@@ -13,9 +13,9 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Bitwedel"
       VALUE "FileDescription", "BitCubby - Desktop-Bereiche"
-      VALUE "FileVersion", "0.18.2"
+      VALUE "FileVersion", "0.18.3"
       VALUE "ProductName", "BitCubby"
-      VALUE "ProductVersion", "0.18.2"
+      VALUE "ProductVersion", "0.18.3"
       VALUE "OriginalFilename", "bitcubby.exe"
       VALUE "LegalCopyright", "(c) Bitwedel"
     END
