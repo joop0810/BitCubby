@@ -1,0 +1,11 @@
+[build]
+target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=-Wl,--dynamicbase",
+  "-C", "link-arg=-Wl,--nxcompat",
+  "-C", "link-arg=-Wl,--high-entropy-va",
+]

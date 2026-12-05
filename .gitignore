@@ -1,0 +1,6 @@
+target/
+dist/
+medien/
+*.exe
+update.txt
+__pycache__/

@@ -1,0 +1,83 @@
+# Neue Version automatisch bauen, signieren und als GitHub-Release veröffentlichen.
+#
+# Läuft bei jedem Push auf main, der Code ändert. Steht in Cargo.toml eine Version, die es noch
+# nicht als Release gibt, wird sie gebaut und veröffentlicht; sonst passiert nichts.
+# Keine fremden Actions – nur Rust, MinGW, OpenSSL.
+# Der Signierschlüssel liegt als Secret BITCUBBY_UPDATE_KEY im Repository und muss zum
+# öffentlichen Schlüssel AUTO_PUBKEY_HEX in src/update.rs passen.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml, Cargo.lock, "src/**", "res/**", .github/workflows/release.yml, werkzeuge/sign_update.py]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository_owner == 'joop0810'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Code holen
+        run: |
+          git init -q .
+          git fetch -q --depth 1 "https://github.com/${GITHUB_REPOSITORY}.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+
+      - name: Version lesen und prüfen
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^version = "\([0-9.]*\)"$/\1/p' Cargo.toml | head -1)
+          [[ "$v" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || { echo "Version in Cargo.toml ungültig: $v"; exit 1; }
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "Release v$v gibt es schon"; echo skip=1 >> "$GITHUB_OUTPUT"; fi
+
+      - name: Werkzeuge
+        if: steps.v.outputs.skip != '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 >/dev/null
+          rustup toolchain install 1.97.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.97.0
+
+      - name: Bauen
+        if: steps.v.outputs.skip != '1'
+        run: cargo build --release --locked
+
+      - name: Signieren
+        if: steps.v.outputs.skip != '1'
+        env:
+          KEY: ${{ secrets.BITCUBBY_UPDATE_KEY }}
+        run: |
+          v='${{ steps.v.outputs.v }}'
+          [ -n "$KEY" ] || { echo "Secret BITCUBBY_UPDATE_KEY fehlt"; exit 1; }
+          pub=$(sed -n 's/^const AUTO_PUBKEY_HEX: Option<&str> = Some("\([0-9a-f]\{128\}\)");/\1/p' src/update.rs)
+          [ -n "$pub" ] || { echo "AUTO_PUBKEY_HEX fehlt in src/update.rs"; exit 1; }
+          notes=''
+          mkdir -p out
+          cp target/x86_64-pc-windows-gnu/release/bitcubby.exe out/
+          umask 077
+          k="$RUNNER_TEMP/k.pem"
+          printf '%s\n' "$KEY" > "$k"
+          python3 werkzeuge/sign_update.py out/bitcubby.exe "$v" "$notes" "$k" "$pub" out/update.txt
+          shred -u "$k" 2>/dev/null || rm -f "$k"
+
+      - name: Veröffentlichen
+        if: steps.v.outputs.skip != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v='${{ steps.v.outputs.v }}'
+          gh release create "v$v" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "BitCubby $v" --notes "" --latest \
+            out/bitcubby.exe out/update.txt
+
