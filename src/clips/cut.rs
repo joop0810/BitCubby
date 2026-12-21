@@ -40,10 +40,45 @@ pub fn run(src: &str, part: &Path, a: i64, b: i64, p: &Progress) -> R<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let r = inner(src, part, a, b, p);
+    // Quelle mit falschen Kodier-Daten: berichtigte Kopie schneiden (das Original bleibt unberührt),
+    // sonst liest der Decoder die Bilder falsch (grüne Streifen)
+    let tmp = part.with_extension("quelle");
+    let fixed = match super::mp4fix::analyze(Path::new(src)) {
+        super::mp4fix::Outcome::Broken(..) => match super::mp4fix::repair_to(Path::new(src), &tmp) {
+            Ok(Some(_)) => {
+                super::log::log("Schnitt: Kodier-Daten der Quelle berichtigt (Original unverändert)");
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                super::log::log(&format!("Schnitt: Quelle nicht berichtigt ({e})"));
+                false
+            }
+        },
+        _ => false,
+    };
+    let from = if fixed { tmp.to_string_lossy().into_owned() } else { src.to_string() };
+    let r = inner(&from, part, a, b, p);
     unsafe { CoUninitialize() };
+    if fixed {
+        let _ = std::fs::remove_file(&tmp);
+    }
     if r.is_err() {
         let _ = std::fs::remove_file(part);
+        return r;
+    }
+    // Neu kodierte Bilder können vom Encoder wieder falsche Kodier-Daten bekommen: Ergebnis prüfen
+    let out = part.with_extension("fix");
+    match super::mp4fix::repair_to(part, &out) {
+        Ok(Some(_)) => {
+            if std::fs::rename(&out, part).is_ok() {
+                super::log::log("Schnitt: Kodier-Daten des Ergebnisses berichtigt");
+            } else {
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => super::log::log(&format!("Schnitt: Ergebnis-Prüfung nicht möglich ({e})")),
     }
     r
 }

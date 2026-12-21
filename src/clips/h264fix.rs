@@ -635,11 +635,19 @@ pub enum Check {
 
 /// `seq`: Kodier-Daten des Encoders, `frames`: Bilder ab dem ersten Schlüsselbild
 pub fn check(seq: &[u8], frames: &[&[u8]]) -> Check {
-    check_inner(seq, frames).unwrap_or(Check::Unknown)
+    check_why(seq, frames).0
 }
 
-fn check_inner(seq: &[u8], frames: &[&[u8]]) -> Option<Check> {
-    let (_, units) = split(seq)?;
+/// Wie `check`, bei `Unknown` zusätzlich der Grund (nur technische Angaben, fürs Protokoll)
+pub fn check_why(seq: &[u8], frames: &[&[u8]]) -> (Check, Option<String>) {
+    match check_inner(seq, frames) {
+        Ok(c) => (c, None),
+        Err(why) => (Check::Unknown, Some(why)),
+    }
+}
+
+fn check_inner(seq: &[u8], frames: &[&[u8]]) -> Result<Check, String> {
+    let (_, units) = split(seq).ok_or("Kodier-Daten nicht zerlegbar")?;
     let mut sps_nal = None;
     let mut pps_nal = None;
     for (s, e) in &units {
@@ -650,37 +658,39 @@ fn check_inner(seq: &[u8], frames: &[&[u8]]) -> Option<Check> {
             _ => {}
         }
     }
-    let sps_nal = sps_nal?;
-    let (rbsp, sps) = parse_sps(sps_nal)?;
-    let pps = parse_pps(pps_nal?)?;
+    let sps_nal = sps_nal.ok_or("keine SPS")?;
+    let (rbsp, sps) = parse_sps(sps_nal).ok_or("SPS nicht lesbar")?;
+    let pps = parse_pps(pps_nal.ok_or("keine PPS")?).ok_or("PPS nicht lesbar")?;
     if pps.sps_id != sps.id {
-        return None;
+        return Err("PPS gehört zu anderer SPS".into());
     }
 
     // Bilder in Scheiben zerlegen
     let mut sliced: Vec<Vec<&[u8]>> = Vec::new();
-    for f in frames.iter().take(MAX_FRAMES) {
-        let (_, us) = split(f)?;
+    for (i, f) in frames.iter().take(MAX_FRAMES).enumerate() {
+        let (_, us) = split(f).ok_or_else(|| format!("Bild {i} nicht zerlegbar ({} Byte)", f.len()))?;
         let mut v = Vec::new();
         for (s, e) in us {
             let u = &f[s..e];
             match nal_type(u) {
                 1 | 5 => v.push(u),
                 // eigene SPS/PPS im Bild: dann gelten die, nicht prüfbar
-                7 | 8 if u != sps_nal && Some(u) != pps_nal => return None,
+                t @ (7 | 8) if u != sps_nal && Some(u) != pps_nal => {
+                    return Err(format!("Bild {i}: abweichende {} im Bild", if t == 7 { "SPS" } else { "PPS" }));
+                }
                 _ => {}
             }
         }
         sliced.push(v);
     }
     if !sliced.first().is_some_and(|f| f.iter().any(|u| nal_type(u) == 5)) {
-        return None;
+        return Err("erstes Bild ohne IDR".into());
     }
 
     let quick = &sliced[..sliced.len().min(CHECK_FRAMES)];
     match fits(quick, &sps, sps.order, &pps) {
-        Some(true) => return Some(Check::Fine),
-        None => return None,
+        Some(true) => return Ok(Check::Fine),
+        None => return Err("Bildkopf nicht lesbar (erste Bilder)".into()),
         Some(false) => {}
     }
 
@@ -699,18 +709,18 @@ fn check_inner(seq: &[u8], frames: &[&[u8]]) -> Option<Check> {
     // was den Schnelltest besteht, muss auch den Rest bestehen
     found.retain(|&o| fits(&sliced, &sps, o, &pps) == Some(true));
     if found.len() != 1 {
-        return Some(Check::Broken);
+        return Ok(Check::Broken);
     }
     let to = found[0];
     let new_sps = write_sps(&rbsp, &sps, to);
     // Gegenprobe: die neue SPS muss sich wieder lesen lassen und die neuen Werte tragen
-    let (_, back) = parse_sps(&new_sps)?;
+    let (_, back) = parse_sps(&new_sps).ok_or("neue SPS nicht lesbar")?;
     if back.order != to || back.id != sps.id {
-        return Some(Check::Broken);
+        return Ok(Check::Broken);
     }
     let old_sps = sps_nal.to_vec();
-    let seq = rebuild(seq, |u| (u == old_sps.as_slice()).then(|| new_sps.clone()))?;
-    Some(Check::Fixed(Fix { seq, old_sps, new_sps, from: sps.order, to }))
+    let seq = rebuild(seq, |u| (u == old_sps.as_slice()).then(|| new_sps.clone())).ok_or("Kodier-Daten nicht neu zusammensetzbar")?;
+    Ok(Check::Fixed(Fix { seq, old_sps, new_sps, from: sps.order, to }))
 }
 
 #[cfg(test)]
@@ -743,6 +753,16 @@ mod tests {
         assert_eq!(fix.to, Order { frame_num_bits: 4, poc_type: 0, poc_lsb_bits: 5 });
         // berichtigte Daten bestehen die Prüfung
         assert!(matches!(check(&fix.seq, &refs), Check::Fine));
+    }
+
+    #[test]
+    fn unknown_names_reason() {
+        let (seq, frames) = load(SAMPLE);
+        let mut refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        refs.push(&[]);
+        let (c, why) = check_why(&seq, &refs);
+        assert!(matches!(c, Check::Unknown));
+        assert!(why.is_some_and(|w| w.contains("nicht zerlegbar")));
     }
 
     #[test]

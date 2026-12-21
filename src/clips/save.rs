@@ -15,12 +15,14 @@ use crate::clips::ring::{Clip, Pkt};
 /// Passen die Kodier-Daten des Encoders zu den Bildern? Wenn nicht, berichtigte Fassung.
 /// Manche Hardware-Encoder melden sonst Daten, mit denen kein Player die
 /// Bilder lesen kann – der Clip wäre schwarz bzw. grün.
-fn check_seq(clip: &Clip) -> Option<Fix> {
+/// Zweiter Wert: `true` = im Speicher nicht prüfbar, die fertige Datei wird nachgeprüft.
+fn check_seq(clip: &Clip) -> (Option<Fix>, bool) {
     if clip.vinfo.seq.is_empty() {
-        return None;
+        return (None, true);
     }
     let frames: Vec<&[u8]> = clip.video.iter().map(|p| p.data.as_slice()).collect();
-    match h264fix::check(&clip.vinfo.seq, &frames) {
+    let (check, why) = h264fix::check_why(&clip.vinfo.seq, &frames);
+    let fix = match check {
         Check::Fine => None,
         Check::Fixed(f) => {
             crate::clips::log::log(&format!(
@@ -38,9 +40,34 @@ fn check_seq(clip: &Clip) -> Option<Fix> {
             None
         }
         Check::Unknown => {
-            crate::clips::log::log("Hinweis: Kodier-Daten konnten nicht geprüft werden (unbekannte Encoder-Einstellungen)");
-            None
+            crate::clips::log::log(&format!(
+                "Hinweis: Kodier-Daten im Speicher nicht prüfbar ({}) – die Datei wird nach dem Speichern geprüft",
+                why.as_deref().unwrap_or("?")
+            ));
+            return (None, true);
         }
+    };
+    (fix, false)
+}
+
+/// Fertige Datei so prüfen wie die Clip-Reparatur und, wenn nötig, sofort berichtigen.
+/// Geändert werden nur die Kodier-Daten im Inhaltsverzeichnis, die Bilder bleiben unverändert.
+fn check_file(part: &Path) {
+    let fixed = part.with_extension("fix");
+    match crate::clips::mp4fix::repair_to(part, &fixed) {
+        Ok(None) => {}
+        Ok(Some((from, to))) => {
+            if std::fs::rename(&fixed, part).is_ok() {
+                crate::clips::log::log(&format!(
+                    "Kodier-Daten der Datei berichtigt (Reihenfolge Typ {} → {})",
+                    from.poc_type, to.poc_type
+                ));
+            } else {
+                let _ = std::fs::remove_file(&fixed);
+                crate::clips::log::log("Achtung: berichtigte Datei konnte nicht übernommen werden");
+            }
+        }
+        Err(e) => crate::clips::log::log(&format!("Hinweis: Datei-Prüfung nicht möglich ({e})")),
     }
 }
 
@@ -117,7 +144,7 @@ fn write_inner(clip: &Clip, path: &Path) -> windows::core::Result<()> {
         let w = crate::clips::sys::sink_writer(&crate::util::wide(&part.to_string_lossy()), &attrs)?;
 
         let vi = &clip.vinfo;
-        let fix = check_seq(clip);
+        let (fix, recheck) = check_seq(clip);
         let seq: &[u8] = fix.as_ref().map_or(&vi.seq, |f| &f.seq);
         let vt = crate::clips::sys::media_type()?;
         vt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -166,6 +193,9 @@ fn write_inner(clip: &Clip, path: &Path) -> windows::core::Result<()> {
         }
         w.Finalize()?;
         drop(w);
+        if recheck {
+            check_file(&part);
+        }
         std::fs::rename(&part, path).map_err(|_| windows::core::Error::new(E_FAIL, tr!("Umbenennen fehlgeschlagen", "Rename failed")))?;
         Ok(())
     }
