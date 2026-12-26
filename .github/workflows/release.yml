@@ -32,6 +32,7 @@ jobs:
     outputs:
       v: ${{ steps.v.outputs.v }}
       neu: ${{ steps.v.outputs.neu }}
+      probe: ${{ steps.v.outputs.probe }}
     steps:
       - uses: actions/checkout@v4
       - name: Version lesen und prüfen
@@ -48,6 +49,9 @@ jobs:
             echo "neu=1" >> "$GITHUB_OUTPUT"
             awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' NEU.md | grep -q '[^[:space:]]' || { echo "In NEU.md fehlt der Abschnitt $v"; exit 1; }
           fi
+          # Schon im Testkanal? Sonst steht der Probelauf noch aus (auch wenn er beim letzten Mal scheiterte)
+          t=$(gh release download test -p update.txt -O - 2>/dev/null | sed -n 's/^version=//p' || true)
+          if [ "$t" != "$v" ]; then echo "probe=1" >> "$GITHUB_OUTPUT"; fi
       - name: Werkzeuge
         run: |
           sudo apt-get update -qq
@@ -125,20 +129,24 @@ jobs:
             bitcubby.exe bitclips.exe bitdesk.exe bittools.exe update.txt
 
   probelauf:
-    needs: [bauen, signieren]
+    needs: [bauen, pruefen, signieren]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && github.repository_owner == 'joop0810' &&
+      needs.pruefen.result == 'success' && needs.signieren.result != 'failure' && needs.bauen.outputs.probe == '1'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: programme
-          path: out
+      - name: Veröffentlichte Datei holen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "v${{ needs.bauen.outputs.v }}" -p bitcubby.exe -D out
       - name: Jedes Modul laden, prüfen und starten
         run: ./werkzeuge/probelauf.ps1 -Exe out\bitcubby.exe -Selbsttest
 
   testkanal:
     needs: [bauen, probelauf]
+    if: "!cancelled() && needs.probelauf.result == 'success'"
     runs-on: ubuntu-24.04
     permissions:
       contents: write

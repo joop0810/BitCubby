@@ -31,6 +31,19 @@ function Warten($p, $sekunden) {
     $p.ExitCode
 }
 
+# Profil anlegen lassen. Danach zeigen die Umgebungsvariablen auf dieses Konto statt auf das von GitHub:
+# Windows leitet daraus ab, wo %APPDATA% liegt.
+$null = Warten (Starten "$env:SystemRoot\System32\cmd.exe" @('/c', 'exit')) 60
+$profil = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq (Get-LocalUser $name).SID.Value).LocalPath
+if (-not $profil) { throw 'Das Prüfkonto hat kein Profil.' }
+$env:USERPROFILE = $profil
+$env:HOMEPATH = $profil.Substring(2)
+$env:APPDATA = "$profil\AppData\Roaming"
+$env:LOCALAPPDATA = "$profil\AppData\Local"
+$env:TEMP = $env:TMP = "$profil\AppData\Local\Temp"
+$env:USERNAME = $name
+"Konto $name, Profil $profil"
+
 $fehler = 0
 foreach ($e in $Exe) {
     $kurz = Split-Path $e -Leaf
