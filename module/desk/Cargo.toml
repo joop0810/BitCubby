@@ -1,0 +1,14 @@
+[package]
+name = "modul-desk"
+description = "BitDesk - Desktop-Bereiche"
+version.workspace = true
+edition.workspace = true
+publish = false
+build = "../../gemeinsam/ressourcen.rs"
+
+[[bin]]
+name = "bitdesk"
+path = "src/main.rs"
+
+[dependencies]
+gemeinsam = { path = "../../gemeinsam", features = ["desk"] }

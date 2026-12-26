@@ -1,0 +1,14 @@
+[package]
+name = "zentrale"
+description = "BitCubby"
+version.workspace = true
+edition.workspace = true
+publish = false
+build = "../gemeinsam/ressourcen.rs"
+
+[[bin]]
+name = "bitcubby"
+path = "src/main.rs"
+
+[dependencies]
+gemeinsam = { path = "../gemeinsam" }

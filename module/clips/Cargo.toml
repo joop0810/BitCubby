@@ -1,0 +1,14 @@
+[package]
+name = "modul-clips"
+description = "BitClips - Spiel-Clips"
+version.workspace = true
+edition.workspace = true
+publish = false
+build = "../../gemeinsam/ressourcen.rs"
+
+[[bin]]
+name = "bitclips"
+path = "src/main.rs"
+
+[dependencies]
+gemeinsam = { path = "../../gemeinsam", features = ["clips"] }

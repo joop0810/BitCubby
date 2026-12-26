@@ -1,7 +1,10 @@
-//! BitCubby – schlanke Desktop-Bereiche für Windows.
-//! Keine Netzwerkzugriffe, keine Telemetrie, keine Adminrechte.
+//! Der gemeinsame Kern von BitCubby und seinen Modulen.
+//! Keine Telemetrie, keine Adminrechte. Netzwerk nur in der Zentrale, für Updates und Module.
+//!
+//! Aus diesem Code entstehen vier Programme (`produkt.rs`): die Zentrale `bitcubby.exe` und die
+//! Module `bitclips.exe`, `bitdesk.exe`, `bittools.exe`. `produkt::ART` steht beim Übersetzen
+//! fest; was ein Programm nicht braucht, wirft der Compiler heraus.
 
-#![windows_subsystem = "windows"]
 #![allow(clippy::too_many_arguments, clippy::wrong_self_convention, clippy::type_complexity, clippy::needless_range_loop)]
 
 #[macro_use]
@@ -21,6 +24,8 @@ mod keys;
 mod icons;
 mod locks;
 mod look;
+mod modul;
+mod produkt;
 mod security;
 mod settings;
 mod shell;
@@ -51,12 +56,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{FenceCfg, Kind, Settings};
 use crate::fence::Fence;
+use crate::produkt::*;
 use crate::shell::Menu;
 use crate::util::*;
 
-pub const APP_NAME: &str = "BitCubby";
+pub const APP_NAME: &str = produkt::NAME;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const TRAY_CLASS: &str = "Bitwedel.BitCubby.Tray";
+const TRAY_CLASS: &str = produkt::KLASSE;
 const WM_TRAY: u32 = WM_APP + 1;
 /// Ein zweiter Start von bitcubby.exe schickt diese Nachricht: "Menü zeigen".
 const WM_SHOW_MENU: u32 = WM_APP + 2;
@@ -71,6 +77,8 @@ static WELCOME_PENDING: AtomicBool = AtomicBool::new(false);
 /// Nur beim bewussten "Beenden" alle Symbole auf den Desktop zurückgeben –
 /// nicht beim Abmelden/Herunterfahren (beim nächsten Start würden sie sonst flackern).
 static RELEASE_ON_EXIT: AtomicBool = AtomicBool::new(false);
+/// Von der Zentrale gestartet: kein eigenes Tray-Symbol, und mit ihr ist Schluss.
+static ALS_MODUL: AtomicBool = AtomicBool::new(false);
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub struct App {
@@ -283,30 +291,76 @@ fn locks_arg() -> Option<(usize, String)> {
     config::folder_allowed(&p).then_some((kind, p))
 }
 
-fn main() {
+/// Läuft schon eine Instanz? Ihr Bescheid geben, dass sie sich beenden soll, und darauf warten.
+fn laufende_beenden() -> i32 {
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let h = FindWindowW(wide(TRAY_CLASS).as_ptr(), null());
+        if h.is_null() {
+            return 2; // läuft gar nicht
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        PostMessageW(h, WM_MODUL, K_ENDE, 0);
+        if p.is_null() {
+            return 1;
+        }
+        let r = WaitForSingleObject(p, 20_000);
+        CloseHandle(p);
+        (r != WAIT_OBJECT_0) as i32
+    }
+}
+
+/// Endet die Zentrale (auch durch einen Absturz), endet das Modul ordentlich mit.
+fn auf_gastgeber_achten(pid: u32, tray: HWND) {
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    let tray = tray as usize;
+    std::thread::spawn(move || unsafe {
+        let p = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !p.is_null() {
+            WaitForSingleObject(p, INFINITE);
+            CloseHandle(p);
+        }
+        PostMessageW(tray as HWND, WM_MODUL, K_ENDE, 0);
+    });
+}
+
+/// Einstieg aller vier Programme
+pub fn start() {
     let want_new = std::env::args_os().nth(1).is_some_and(|a| a == autostart::ARG_NEW);
     let want_locks = locks_arg();
     security::harden();
     i18n::init();
+    let gastgeber = std::env::var(GASTGEBER).ok().and_then(|v| v.parse::<u32>().ok()).filter(|_| !ZENTRALE);
+    // Nicht an Programme vererben, die von hier aus geöffnet werden
+    std::env::remove_var(GASTGEBER);
+    ALS_MODUL.store(gastgeber.is_some(), Ordering::Relaxed);
+    if std::env::args_os().nth(1).is_some_and(|a| a == ARG_ENDE) {
+        std::process::exit(laufende_beenden());
+    }
+    if ZENTRALE && std::env::args_os().nth(1).is_some_and(|a| a == "--selbsttest") {
+        std::process::exit(modul::selbsttest(std::env::args().nth(2)));
+    }
     // Erhöhter Lesemodus für die Plattengesundheit (vom Benutzer per UAC bestätigt): nur lesen, dann Ende
-    if std::env::args_os().nth(1).is_some_and(|a| a == hardware::ARG_HEALTH) {
+    if TOOLS && std::env::args_os().nth(1).is_some_and(|a| a == hardware::ARG_HEALTH) {
         hardware::elevated_main(TRAY_CLASS);
         return;
     }
-    // Aufnahme-Prozess der Spiel-Clips (von BitCubby gestartet)
-    if std::env::args_os().nth(1).is_some_and(|a| a == clips::ARG) {
+    // Aufnahme-Prozess der Spiel-Clips (von BitClips gestartet)
+    if CLIPS && std::env::args_os().nth(1).is_some_and(|a| a == clips::ARG) {
         std::process::exit(clips::run::main(TRAY_CLASS) as i32);
     }
     // Schnitt-Editor für einen Clip (eigenes Fenster)
-    if std::env::args_os().nth(1).is_some_and(|a| a == clips::EDIT_ARG) {
+    if CLIPS && std::env::args_os().nth(1).is_some_and(|a| a == clips::EDIT_ARG) {
         std::process::exit(clips::editor::main(std::env::args_os().nth(2)) as i32);
     }
     // Vorschaubilder für die Clip-Galerie erzeugen (kurzlebig, von BitCubby gestartet)
-    if std::env::args_os().nth(1).is_some_and(|a| a == clips::thumbs::ARG) {
+    if CLIPS && std::env::args_os().nth(1).is_some_and(|a| a == clips::thumbs::ARG) {
         std::process::exit(clips::thumbs::main() as i32);
     }
     // Expertenmodus: Clips prüfen und reparieren (nur auf Knopfdruck, von BitCubby gestartet)
-    if std::env::args_os().nth(1).is_some_and(|a| a == clips::thumbs::REPAIR_ARG) {
+    if CLIPS && std::env::args_os().nth(1).is_some_and(|a| a == clips::thumbs::REPAIR_ARG) {
         std::process::exit(clips::thumbs::main_repair() as i32);
     }
     // Nach einem Update: warten, bis die alte Version beendet ist
@@ -314,11 +368,10 @@ fn main() {
     if security::is_elevated() {
         shell::message(
             null_mut(),
-            tr!(
-                "BitCubby wurde mit Administratorrechten gestartet.\n\nAus Sicherheitsgründen läuft BitCubby nur mit normalen Benutzerrechten, \
-                 sonst würden alle daraus geöffneten Programme ebenfalls als Administrator starten.",
-                "BitCubby was started with administrator rights.\n\nFor security reasons BitCubby only runs with normal user rights; \
-                 otherwise every program opened from it would also run as administrator."
+            &trf!(
+                "{0} wurde mit Administratorrechten gestartet.\n\nAus Sicherheitsgründen läuft {0} nur mit normalen Benutzerrechten, sonst würden alle daraus geöffneten Programme ebenfalls als Administrator starten.",
+                "{0} was started with administrator rights.\n\nFor security reasons {0} only runs with normal user rights; otherwise every program opened from it would also run as administrator.",
+                APP_NAME
             ),
             MB_ICONWARNING | MB_OK,
         );
@@ -326,7 +379,7 @@ fn main() {
     }
     unsafe {
         // Nur eine Instanz pro Benutzersitzung
-        let mutex = CreateMutexW(null(), 1, wide("Local\\Bitwedel.BitCubby.Instance").as_ptr());
+        let mutex = CreateMutexW(null(), 1, wide(MUTEX).as_ptr());
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             // Läuft schon: der laufenden Instanz Bescheid geben.
             let other = FindWindowW(wide(TRAY_CLASS).as_ptr(), null());
@@ -343,13 +396,19 @@ fn main() {
                     };
                     SendMessageTimeoutW(other, WM_COPYDATA, 0, &cds as *const _ as LPARAM, SMTO_ABORTIFHUNG, 5000, null_mut());
                 } else {
-                    PostMessageW(other, if want_new { WM_NEW_AREA } else { WM_SHOW_MENU }, 0, 0);
+                    if want_new {
+                        PostMessageW(other, WM_NEW_AREA, 0, 0);
+                    } else if ZENTRALE {
+                        PostMessageW(other, WM_SHOW_MENU, 0, 0);
+                    } else if gastgeber.is_none() {
+                        PostMessageW(other, WM_MODUL, K_OEFFNEN, 0);
+                    }
                 }
             }
             return;
         }
         // Der Vorgänger „Deskbit“ darf nicht gleichzeitig laufen (beide würden dieselben Symbole verwalten)
-        if !FindWindowW(wide("Bitwedel.Deskbit.Tray").as_ptr(), null()).is_null() {
+        if ZENTRALE && !FindWindowW(wide("Bitwedel.Deskbit.Tray").as_ptr(), null()).is_null() {
             shell::message(
                 null_mut(),
                 tr!(
@@ -362,7 +421,8 @@ fn main() {
             );
             return;
         }
-        let migrated = config::migrate_from_deskbit();
+        let migrated = ZENTRALE && config::migrate_from_deskbit();
+        let frisch = config::uebernehmen();
         CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
         let hinst = GetModuleHandleW(null());
         fence::register_class(hinst);
@@ -405,7 +465,15 @@ fn main() {
             if first_run {
                 a.settings.behavior.areas = false;
             }
-            if a.settings.behavior.areas {
+            if DESK && frisch && !a.settings.behavior.areas {
+                // Wer das Modul lädt, will die Bereiche auch haben
+                a.settings.behavior.areas = true;
+                autostart::set_menu(true);
+            }
+            if !DESK {
+                // Die Bereiche gehören BitDesk. Hier nur aufbewahren, nichts am Desktop ändern.
+                a.parked = loaded.unwrap_or_default();
+            } else if a.settings.behavior.areas {
                 for cfg in loaded.unwrap_or_default() {
                     a.add_fence(cfg);
                 }
@@ -421,46 +489,65 @@ fn main() {
                 }
             }
         });
-        if first_run {
-            // Desktop-Bereiche sind ab Werk aus: kein Bereich, kein Eintrag im Desktop-Rechtsklickmenü.
-            // Einschalten unter Einstellungen → Bereiche.
+        if first_run || frisch {
             with_app(|a| a.save());
+        }
+        if first_run && ZENTRALE {
             autostart::set(true);
             autostart::remove_legacy();
-        }
-        if !first_run {
+        } else {
             autostart::repair();
         }
-        if !areas_enabled() && autostart::menu_enabled() {
+        if DESK && !areas_enabled() && autostart::menu_enabled() {
             autostart::set_menu(false);
         }
-        // „Wer sperrt das?“-Menüeintrag an die Einstellung angleichen (auch nach Verschieben der EXE)
-        let locks_menu = with_app(|a| a.settings.behavior.locks_menu).unwrap_or(false);
-        if autostart::locks_menu_enabled() != locks_menu {
-            autostart::set_locks_menu(locks_menu);
+        if TOOLS {
+            // „Wer sperrt das?“-Menüeintrag an die Einstellung angleichen (auch nach Verschieben der EXE)
+            let locks_menu = with_app(|a| a.settings.behavior.locks_menu).unwrap_or(false);
+            if autostart::locks_menu_enabled() != locks_menu {
+                autostart::set_locks_menu(locks_menu);
+            }
         }
-        WELCOME_PENDING.store(first_run, Ordering::Relaxed);
+        WELCOME_PENDING.store(first_run && ZENTRALE, Ordering::Relaxed);
         bg::init(tray);
-        autostart::migrate_from_deskbit();
-        keys::apply();
-        clips::ui::init();
+        match ART {
+            Art::Zentrale => {
+                autostart::migrate_from_deskbit();
+                modul::init(!first_run);
+                update::startup();
+                if first_run {
+                    PostMessageW(tray, WM_MODUL, K_OEFFNEN, 0);
+                }
+            }
+            Art::Clips => {
+                clips::ui::init();
+                PostMessageW(tray, WM_CLIPS_ASK, 0, 0);
+            }
+            Art::Tools => keys::apply(),
+            Art::Desk => {}
+        }
         SetTimer(tray, TIMER_CLIPS, 3000, None);
-        update::startup();
-        tray_add(tray);
-        PostMessageW(tray, WM_CLIPS_ASK, 0, 0);
+        match gastgeber {
+            Some(pid) => auf_gastgeber_achten(pid, tray),
+            None => tray_add(tray),
+        }
         if migrated {
             toast::show(tr!("Bereiche und Einstellungen von Deskbit übernommen", "Areas and settings taken over from Deskbit"));
         }
 
-        let hook = SetWinEventHook(
-            EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_FOREGROUND,
-            null_mut(),
-            Some(on_foreground),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
+        let hook = if DESK {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                null_mut(),
+                Some(on_foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        } else {
+            null_mut()
+        };
 
         if let Some(p) = want_locks {
             PENDING_LOCKS.with(|c| *c.borrow_mut() = Some(p));
@@ -470,12 +557,17 @@ fn main() {
         }
 
         run_loop();
-        clips::ui::quit();
+        if CLIPS {
+            clips::ui::quit();
+        }
 
         if !hook.is_null() {
             UnhookWinEvent(hook);
         }
         tray_delete(tray);
+        if ZENTRALE {
+            modul::ende(!RELEASE_ON_EXIT.load(Ordering::Relaxed));
+        }
         with_app(|a| {
             a.save();
             if RELEASE_ON_EXIT.load(Ordering::Relaxed) {
@@ -630,6 +722,22 @@ fn cfg_items(c: &FenceCfg) -> Vec<String> {
     match &c.kind {
         Kind::Desktop(v) => v.clone(),
         _ => Vec::new(),
+    }
+}
+
+/// Gab es vor den Modulen benutzte Desktop-Bereiche?
+pub fn hat_bereiche() -> bool {
+    with_app(|a| a.settings.behavior.areas && !a.parked.is_empty()).unwrap_or(false)
+}
+
+/// Zentrale: BitDesk fehlt oder startet nicht. Einsortierte Symbole wieder auf den Desktop legen,
+/// die Einsortierung selbst bleibt gespeichert. Startet BitDesk später, räumt es sie wieder weg.
+pub fn symbole_zeigen() {
+    let datei = config::path().map(|p| p.with_file_name("desk.cfg")).and_then(|p| config::load(&p));
+    let Some((dirs, alt)) = with_app(|a| (a.desktop_dirs.clone(), a.parked.clone())) else { return };
+    let bereiche = datei.map_or(alt, |(_, f)| f);
+    for p in bereiche.iter().flat_map(cfg_items) {
+        set_file_hidden(&dirs, &p, false);
     }
 }
 
@@ -926,8 +1034,8 @@ fn tray_add(tray: HWND) {
             copy_into(
                 &mut info.szInfo,
                 tr!(
-                    "Klick auf dieses Symbol öffnet die Clip-Einstellungen. Im Spiel speichert Strg+F12 die letzten Sekunden als Clip.",
-                    "Click this icon to open the clip settings. In a game, Ctrl+F12 saves the last seconds as a clip."
+                    "Klick auf dieses Symbol öffnet BitCubby. Dort lädst du die Module, die du brauchst.",
+                    "Click this icon to open BitCubby. There you download the modules you need."
                 ),
             );
             Shell_NotifyIconW(NIM_MODIFY, &info);
@@ -945,13 +1053,21 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_TRAY => {
             match (lp & 0xffff) as u32 {
                 WM_CONTEXTMENU => tray_menu(hwnd),
-                NIN_SELECT | NIN_KEYSELECT => settings::open(settings::Page::Clips, None),
+                NIN_SELECT | NIN_KEYSELECT => settings::open(STARTSEITE, None),
                 _ => {}
             }
             0
         }
         WM_TIMER if wp == TIMER_CLIPS => {
-            clips::ui::tick();
+            match ART {
+                Art::Zentrale => modul::tick(),
+                Art::Clips => clips::ui::tick(),
+                _ => {}
+            }
+            0
+        }
+        WM_MODUL => {
+            kommando(hwnd, wp);
             0
         }
         WM_TIMER if wp == TIMER_TRAY_RETRY => {
@@ -963,7 +1079,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             tray_menu(hwnd);
             0
         }
-        WM_NEW_AREA => {
+        WM_NEW_AREA if DESK => {
             new_desktop_fence();
             0
         }
@@ -971,21 +1087,21 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             // Von einer zweiten Instanz: nur einen gültigen lokalen Pfad annehmen
             let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
             let n = cds.cbData as usize;
-            if cds.dwData == clips::COPY_STATUS {
+            if CLIPS && cds.dwData == clips::COPY_STATUS {
                 // Vom Aufnahme-Prozess: nur vom eigenen Kind angenommen (prüft clips::ui)
                 if !cds.lpData.is_null() && n > 0 && n <= clips::MAX_WIRE {
                     clips::ui::on_status(wp as HWND, std::slice::from_raw_parts(cds.lpData as *const u8, n));
                 }
                 return 1;
             }
-            if cds.dwData == hardware::COPY_HEALTH {
+            if TOOLS && cds.dwData == hardware::COPY_HEALTH {
                 // Vom erhöhten Lesemodus: nur Zahlen, streng geprüft
                 if !cds.lpData.is_null() && n > 0 && n <= hardware::MAX_WIRE {
                     hardware::on_health(std::slice::from_raw_parts(cds.lpData as *const u8, n));
                 }
                 return 1;
             }
-            if cds.dwData != COPY_LOCKS || !n.is_multiple_of(2) || n == 0 || n > config::MAX_PATH_CHARS * 2 || cds.lpData.is_null() {
+            if !TOOLS || cds.dwData != COPY_LOCKS || !n.is_multiple_of(2) || n == 0 || n > config::MAX_PATH_CHARS * 2 || cds.lpData.is_null() {
                 return 0;
             }
             let w = std::slice::from_raw_parts(cds.lpData as *const u16, n / 2);
@@ -1042,88 +1158,108 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         _ if msg != 0 && msg == MSG_TASKBAR_CREATED.load(Ordering::Relaxed) => {
             // Explorer wurde neu gestartet: Tray-Symbol wiederherstellen
-            TRAY_TRIES.store(0, Ordering::Relaxed);
-            tray_add(hwnd);
+            if !ALS_MODUL.load(Ordering::Relaxed) {
+                TRAY_TRIES.store(0, Ordering::Relaxed);
+                tray_add(hwnd);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
-/// Extras im Tray-Menü: (Seite, Deutsch, Englisch)
-const TOOL_PAGES: [(settings::Page, &str, &str); 5] = [
-    (settings::Page::Display, "Monitor-Helligkeit und Ton …", "Monitor brightness and sound …"),
-    (settings::Page::Locks, "Wer sperrt eine Datei? …", "Who is locking a file? …"),
-    (settings::Page::Disk, "Speicherplatz …", "Disk usage …"),
-    (settings::Page::Startup, "Autostart …", "Startup apps …"),
-    (settings::Page::Hardware, "Hardware auslesen …", "Hardware overview …"),
-];
-
-fn tray_menu(hwnd: HWND) {
-    let hidden = with_app(|a| a.hidden).unwrap_or(false);
-    let menu = Menu::new();
-    menu.flags(8, tr!("Einstellungen …", "Settings …"), MF_STRING | MF_DEFAULT);
-    menu.sep();
-    // Spiel-Clips zuerst
-    match clips::ui::running() {
-        Some(k) => {
-            let save = tr!("Clip speichern", "Save clip");
-            let t = if k == 0 { save.to_string() } else { format!("{save}\t{}", keys::label(k)) };
-            menu.item(7, &t);
+/// Ein Kommando der Zentrale (oder von `--beenden`)
+fn kommando(hwnd: HWND, k: usize) {
+    match k {
+        K_OEFFNEN => settings::open(STARTSEITE, None),
+        K_ENDE => quit(),
+        K_ENDE_UPDATE => quit_for_update(),
+        K_SPRACHE => {
+            i18n::init();
+            settings::sprache(null_mut());
         }
-        None if !clips::ui::enabled() => menu.item(9, tr!("Spiel-Clips einschalten", "Turn on game clips")),
-        None => {}
+        K_CLIP_SPEICHERN if CLIPS => clips::ui::save_now(),
+        K_CLIP_GALERIE if CLIPS => settings::open(settings::Page::Library, None),
+        K_CLIP_ORDNER if CLIPS => clips::ui::act(hwnd, tools::T::ClipFolderOpen),
+        K_BEREICH_NEU if DESK => new_desktop_fence(),
+        K_BEREICH_ORDNER if DESK => new_folder_fence(),
+        K_BEREICHE_ZEIGEN if DESK => {
+            with_app(|a| a.set_hidden(!a.hidden));
+        }
+        _ if TOOLS => {
+            if let Some((pg, _, _)) = k.checked_sub(K_SEITE).and_then(|n| TOOL_PAGES.get(n)) {
+                settings::open(*pg, None);
+            }
+        }
+        _ => {}
     }
-    menu.item(11, tr!("Meine Clips …", "My clips …"));
-    menu.item(10, tr!("Clip-Ordner öffnen", "Open clips folder"));
-    menu.sep();
-    let areas = shell::Menu::new();
-    let on = areas_enabled();
-    areas.flags(12, tr!("Desktop-Bereiche verwenden", "Use desktop areas"), MF_STRING | if on { MF_CHECKED } else { 0 });
-    areas.sep();
-    areas.item(1, tr!("Neuer Bereich …", "New area …"));
-    areas.item(6, tr!("Neuer Ordner-Bereich …", "New folder area …"));
-    if on {
-        areas.item(2, if hidden { tr!("Bereiche einblenden", "Show areas") } else { tr!("Bereiche ausblenden", "Hide areas") });
-    }
-    menu.sub(tr!("Desktop-Bereiche", "Desktop areas"), areas, true);
-    let audio = shell::Menu::new();
+}
+
+/// Ausgabegerät umschalten (Kennungen ab 100). Steht auch im Menü der Zentrale unter BitTools.
+fn audio_menue(menu: &Menu) {
+    let audio = Menu::new();
     let devices = display::audio_devices();
     for (i, (name, default)) in devices.iter().enumerate() {
         audio.flags(100 + i, name, MF_STRING | if *default { MF_CHECKED } else { 0 });
     }
     menu.sub(tr!("Audio-Ausgabe", "Audio output"), audio, !devices.is_empty());
-    let tools = shell::Menu::new();
-    for (i, (_, de, en)) in TOOL_PAGES.iter().enumerate() {
-        tools.item(300 + i, tr!(de, en));
-    }
-    menu.sub("Extras", tools, true);
+}
+
+fn tray_menu(hwnd: HWND) {
+    let menu = Menu::new();
+    menu.flags(8, tr!("Einstellungen …", "Settings …"), MF_STRING | MF_DEFAULT);
     menu.sep();
-    menu.item(4, tr!("Über BitCubby", "About BitCubby"));
-    menu.item(5, tr!("Beenden", "Quit"));
-    match menu.show(hwnd) {
-        8 => settings::open(settings::Page::Clips, None),
-        9 if !clips::ui::enabled() => {
-            clips::ui::act(hwnd, tools::T::ClipOn);
-            settings::open(settings::Page::Clips, None);
+    match ART {
+        Art::Zentrale => modul::menue(&menu),
+        Art::Clips => {
+            match clips::ui::running() {
+                Some(k) => {
+                    let save = tr!("Clip speichern", "Save clip");
+                    let t = if k == 0 { save.to_string() } else { format!("{save}\t{}", keys::label(k)) };
+                    menu.item(K_CLIP_SPEICHERN, &t);
+                }
+                None if !clips::ui::enabled() => menu.item(9, tr!("Spiel-Clips einschalten", "Turn on game clips")),
+                None => {}
+            }
+            menu.item(K_CLIP_GALERIE, tr!("Meine Clips …", "My clips …"));
+            menu.item(K_CLIP_ORDNER, tr!("Clip-Ordner öffnen", "Open clips folder"));
         }
-        10 => clips::ui::act(hwnd, tools::T::ClipFolderOpen),
-        11 => settings::open(settings::Page::Library, None),
-        12 => set_areas_enabled(!areas_enabled()),
-        1 => new_desktop_fence(),
-        6 => new_folder_fence(),
-        2 => {
-            with_app(|a| a.set_hidden(!hidden));
-        }
-        4 => settings::open(settings::Page::About, None),
-        7 => clips::ui::save_now(),
-        n @ 100..=199 => display::set_audio(n - 100),
-        n @ 300..=399 => {
-            if let Some((pg, _, _)) = TOOL_PAGES.get(n - 300) {
-                settings::open(*pg, None);
+        Art::Desk => {
+            let on = areas_enabled();
+            menu.flags(7, tr!("Desktop-Bereiche verwenden", "Use desktop areas"), MF_STRING | if on { MF_CHECKED } else { 0 });
+            menu.item(K_BEREICH_NEU, tr!("Neuer Bereich …", "New area …"));
+            menu.item(K_BEREICH_ORDNER, tr!("Neuer Ordner-Bereich …", "New folder area …"));
+            if on {
+                let hidden = with_app(|a| a.hidden).unwrap_or(false);
+                menu.item(K_BEREICHE_ZEIGEN, if hidden { tr!("Bereiche einblenden", "Show areas") } else { tr!("Bereiche ausblenden", "Hide areas") });
             }
         }
+        Art::Tools => {
+            for (i, (_, de, en)) in TOOL_PAGES.iter().enumerate() {
+                menu.item(K_SEITE + i, tr!(de, en));
+            }
+            audio_menue(&menu);
+        }
+    }
+    menu.sep();
+    menu.item(6, &trf!("Über {}", "About {}", APP_NAME));
+    menu.item(5, tr!("Beenden", "Quit"));
+    match menu.show(hwnd) {
+        0 => {}
+        8 => settings::open(STARTSEITE, None),
+        9 => {
+            if !clips::ui::enabled() {
+                clips::ui::act(hwnd, tools::T::ClipOn);
+            }
+            settings::open(settings::Page::Clips, None);
+        }
+        7 => set_areas_enabled(!areas_enabled()),
+        6 => settings::open(settings::Page::About, None),
         5 => quit(),
-        _ => {}
+        n @ 100..=199 if TOOLS || ZENTRALE => display::set_audio(n - 100),
+        n if ZENTRALE => {
+            modul::menue_wahl(n);
+        }
+        n => kommando(hwnd, n),
     }
 }

@@ -77,6 +77,7 @@ pub enum T {
     UpdCheck,
     UpdInstall,
     UpdAuto,
+    UpdTest,
 }
 
 pub fn is_slider(t: T) -> bool {
@@ -126,7 +127,7 @@ pub fn act(hwnd: HWND, t: T) {
         T::DiskDrive(_) | T::DiskPick | T::DiskOpen(_) | T::DiskCollapse | T::DiskShow(_) | T::DiskFile(_) => crate::diskuse::act(hwnd, t),
         T::BootToggle(_) | T::BootShow(_) | T::BootRefresh => crate::boot::act(hwnd, t),
         T::HwRefresh | T::HwCopy | T::HwSave | T::HwSecret | T::HwAdmin => crate::hardware::act(hwnd, t),
-        T::UpdCheck | T::UpdInstall | T::UpdAuto => crate::update::act(hwnd, t),
+        T::UpdCheck | T::UpdInstall | T::UpdAuto | T::UpdTest => crate::update::act(hwnd, t),
         T::ClipOn
         | T::ClipSave
         | T::ClipLen(_)

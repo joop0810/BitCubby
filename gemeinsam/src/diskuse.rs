@@ -295,7 +295,7 @@ pub fn page(p: &mut P, scroll: i32) -> i32 {
             return;
         }
         let Some(t) = &s.tree else {
-            p.text_c(tr!("Laufwerk anklicken – BitCubby zeigt, welche Ordner wie viel Platz belegen.", "Click a drive – BitCubby shows which folders take up how much space."), x, y + 8.0, 12.5, Weight::Normal, C_MUTED, w);
+            p.text_c(tr!("Laufwerk anklicken – BitTools zeigt, welche Ordner wie viel Platz belegen.", "Click a drive – BitTools shows which folders take up how much space."), x, y + 8.0, 12.5, Weight::Normal, C_MUTED, w);
             y += 30.0;
             return;
         };

@@ -253,8 +253,8 @@ pub fn ask_once(hwnd: HWND) {
     let key = crate::keys::label(c.key);
     let secs = c.seconds;
     let text = trf!(
-        "Willkommen bei BitCubby!\n\nSpiel-Clips einschalten?\n\nSolange ein Spiel im Vollbild läuft, hält BitCubby die letzten {secs} Sekunden bereit. Mit {key} speicherst du sie als Video – kein Konto, keine Cloud, alles bleibt auf deinem PC.\n\nDas lässt sich jederzeit unter Einstellungen → Spiel-Clips ändern.",
-        "Welcome to BitCubby!\n\nTurn on game clips?\n\nWhile a game is running fullscreen, BitCubby keeps the last {secs} seconds ready. Press {key} to save them as a video – no account, no cloud, everything stays on your PC.\n\nYou can change this anytime under Settings → Game clips."
+        "Willkommen bei BitClips!\n\nSpiel-Clips einschalten?\n\nSolange ein Spiel im Vollbild läuft, hält BitClips die letzten {secs} Sekunden bereit. Mit {key} speicherst du sie als Video – kein Konto, keine Cloud, alles bleibt auf deinem PC.\n\nDas lässt sich jederzeit unter Einstellungen → Spiel-Clips ändern.",
+        "Welcome to BitClips!\n\nTurn on game clips?\n\nWhile a game is running fullscreen, BitClips keeps the last {secs} seconds ready. Press {key} to save them as a video – no account, no cloud, everything stays on your PC.\n\nYou can change this anytime under Settings → Game clips."
     );
     let yes = crate::shell::message(hwnd, &text, windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONQUESTION)
         == windows_sys::Win32::UI::WindowsAndMessaging::IDYES;
@@ -567,9 +567,9 @@ pub fn page(p: &mut P, scroll: i32) -> i32 {
         if standalone_running() {
             p.para(
                 tr!(
-                    "Das eigenständige BitClips läuft noch und belegt das Tastenkürzel. Es ist jetzt in BitCubby eingebaut – bitte BitClips beenden \
+                    "Das alte, eigenständige BitClips läuft noch und belegt das Tastenkürzel. Dieses hier ist sein Nachfolger – bitte das alte beenden \
                      (Tray-Symbol → Beenden) und aus dem Autostart nehmen. Die Einstellungen wurden übernommen.",
-                    "The standalone BitClips is still running and holds the hotkey. It is now built into BitCubby – please quit BitClips \
+                    "The old standalone BitClips is still running and holds the hotkey. This one is its successor – please quit the old one \
                      (tray icon → Quit) and remove it from startup. Your settings were carried over."
                 ),
                 x + 4.0,

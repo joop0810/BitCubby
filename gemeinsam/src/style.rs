@@ -170,6 +170,8 @@ pub struct Behavior {
     pub key_audio: u32,
     /// Beim Start einmal nach Updates sehen (Standard: aus)
     pub update_check: bool,
+    /// Auch Testversionen anbieten (Standard: aus)
+    pub update_test: bool,
     /// Hauptschalter Desktop-Bereiche. Fehlt der Eintrag (ältere Version), bleiben sie an;
     /// bei einer neuen Installation setzt BitCubby ihn auf aus.
     pub areas: bool,
@@ -177,14 +179,14 @@ pub struct Behavior {
 
 impl Default for Behavior {
     fn default() -> Self {
-        Behavior { lock: false, snap: true, autoroll: false, mark_web: true, mark_spoof: true, locks_menu: true, key_audio: crate::keys::DEFAULT, update_check: false, areas: true }
+        Behavior { lock: false, snap: true, autoroll: false, mark_web: true, mark_spoof: true, locks_menu: true, key_audio: crate::keys::DEFAULT, update_check: false, update_test: false, areas: true }
     }
 }
 
 impl Behavior {
     pub fn to_kv(&self) -> String {
         format!(
-            "lock={}\nsnap={}\nautoroll={}\nmark_web={}\nmark_spoof={}\nlocks_menu={}\nkey_audio={}\nupdate_check={}\nareas={}\n",
+            "lock={}\nsnap={}\nautoroll={}\nmark_web={}\nmark_spoof={}\nlocks_menu={}\nkey_audio={}\nupdate_check={}\nupdate_test={}\nareas={}\n",
             self.lock as u8,
             self.snap as u8,
             self.autoroll as u8,
@@ -193,6 +195,7 @@ impl Behavior {
             self.locks_menu as u8,
             self.key_audio,
             self.update_check as u8,
+            self.update_test as u8,
             self.areas as u8
         )
     }
@@ -206,6 +209,7 @@ impl Behavior {
             "mark_spoof" => self.mark_spoof = b,
             "locks_menu" => self.locks_menu = b,
             "update_check" => self.update_check = b,
+            "update_test" => self.update_test = b,
             "areas" => self.areas = b,
             "key_audio" => {
                 // streng prüfen: nur Zahl, nur gültige Kombination

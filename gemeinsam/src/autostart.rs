@@ -3,7 +3,7 @@
 //! - Menüpunkt "Neuer BitCubby-Bereich" im Rechtsklickmenü des Desktops
 //!
 //! Es wird kein Code in den Explorer geladen (keine Shell-Erweiterung) –
-//! der Menüpunkt startet nur `bitcubby.exe --new`.
+//! der Menüpunkt startet nur `bitdesk.exe --new`.
 
 use std::ptr::{null, null_mut};
 
@@ -11,6 +11,7 @@ use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::*;
 
 use crate::util::{trim_nul, wide};
+use crate::produkt::{DESK, ZENTRALE};
 use crate::APP_NAME;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -133,10 +134,10 @@ pub fn set_menu(enable: bool) -> bool {
 /// zeigen Autostart und Menüeintrag noch auf den alten Pfad: beim Start korrigieren.
 /// Ausgeschaltetes bleibt aus.
 pub fn repair() {
-    if read_sz(RUN_KEY, Some(APP_NAME)).is_some() && !is_enabled() {
+    if ZENTRALE && read_sz(RUN_KEY, Some(APP_NAME)).is_some() && !is_enabled() {
         set(true);
     }
-    if read_sz(MENU_CMD_KEY, None).is_some() && !menu_enabled() {
+    if DESK && read_sz(MENU_CMD_KEY, None).is_some() && !menu_enabled() {
         set_menu(true);
     }
 }
@@ -170,7 +171,7 @@ pub fn migrate_from_deskbit() {
     }
     if read_sz(r"Software\Classes\DesktopBackground\Shell\Deskbit\command", None).is_some() {
         tree(r"Software\Classes\DesktopBackground\Shell\Deskbit");
-        set_menu(true);
+        set_menu(true); // zeigt noch auf die Zentrale, BitDesk berichtigt es bei seinem Start
     }
     // „Wer sperrt das?“ und „Prüfsumme“: die neuen Einträge setzt der Start anhand der Einstellung
     tree(r"Software\Classes\*\shell\DeskbitLocks");

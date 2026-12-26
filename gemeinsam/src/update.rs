@@ -9,6 +9,12 @@
 //! 4. Die neue EXE wird geladen und muss Größe und SHA-256 aus der signierten Datei haben.
 //! 5. Austausch: alte EXE → `….exe.old` (Sicherung), neue EXE an ihre Stelle, Neustart.
 //!
+//! Dieselbe Datei nennt auch die Module, die zu dieser Version gehören, mit Größe und SHA-256
+//! (`modul.rs`). Ein Schlüssel und eine Prüfung gelten damit für alle Programme.
+//!
+//! Neue Versionen erscheinen zuerst als Testversion (Release mit dem festen Namen `test`). Nur wer
+//! „Testversionen“ einschaltet, bekommt sie angeboten; freigegeben wird später dieselbe Datei.
+//!
 //! Netzwerk (winhttp.dll) und Kryptografie (bcrypt.dll) kommen von Windows selbst,
 //! geladen erst bei Bedarf und nur aus System32.
 
@@ -38,20 +44,55 @@ const PUBKEY_HEX: Option<&str> = Some("5b26a2b70ab8d5bc33407521938b2c7852cf50fa8
 
 /// Nur zu diesen Servern wird verbunden (GitHub und seine Download-Server).
 const HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
-const MAX_MANIFEST: u64 = 16 * 1024;
-const MAX_EXE: u64 = 20 * 1024 * 1024;
+pub const MAX_MANIFEST: u64 = 16 * 1024;
+pub const MAX_EXE: u64 = 20 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 pub const ARG_AFTER_UPDATE: &str = "--after-update";
 
 // ---------------------------------------------------------------- Zustand
 
+/// Inhalt einer Update-Datei, deren Signatur stimmt
 #[derive(Clone)]
-struct Info {
+pub struct Katalog {
     version: String,
     notes: String,
     size: u64,
     sha256: [u8; 32],
+    module: Vec<Eintrag>,
+    /// die Datei selbst, samt Signatur
+    pub roh: Vec<u8>,
+}
+
+/// Ein Modul in der Update-Datei
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eintrag {
+    pub id: String,
+    pub version: String,
+    pub size: u64,
+    sha256: [u8; 32],
+}
+
+impl Eintrag {
+    /// Ist das genau die beschriebene Datei?
+    pub fn passt(&self, data: &[u8]) -> bool {
+        data.len() as u64 == self.size && data.starts_with(b"MZ") && sha256(data) == Some(self.sha256)
+    }
+}
+
+impl Katalog {
+    pub fn modul(&self, id: &str) -> Option<Eintrag> {
+        self.module.iter().find(|e| e.id == id).cloned()
+    }
+}
+
+/// Was angeboten wird
+#[derive(Clone)]
+enum Neu {
+    /// eine neue Zentrale; die passenden Module holt sie sich nach dem Neustart
+    Zentrale(Katalog),
+    /// neue Module zu dieser Zentrale
+    Module(Vec<usize>),
 }
 
 #[derive(Default)]
@@ -60,8 +101,8 @@ enum St {
     Idle,
     Checking,
     Current,
-    Available(Info),
-    Downloading(Info),
+    Available(Neu),
+    Downloading(Katalog),
     Error(String),
 }
 
@@ -129,14 +170,36 @@ pub fn split_signed(text: &[u8]) -> Option<(&[u8], [u8; 64])> {
     Some((msg, sig.try_into().ok()?))
 }
 
+/// Ist `a` eine höhere Version als `b`?
+pub fn neuer(a: &str, b: &str) -> bool {
+    matches!((parse_version(a), parse_version(b)), (Some(a), Some(b)) if a > b)
+}
+
+/// „clips 0.19.0 1234567 <sha256>“
+fn parse_modul(v: &str) -> Option<Eintrag> {
+    let mut t = v.split(' ');
+    let (id, version, size, sha) = (t.next()?, t.next()?, t.next()?, t.next()?);
+    if t.next().is_some() || id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    parse_version(version)?;
+    Some(Eintrag {
+        id: id.into(),
+        version: version.into(),
+        size: size.parse().ok().filter(|&n| n > 1024 && n <= MAX_EXE)?,
+        sha256: unhex(sha)?.try_into().ok()?,
+    })
+}
+
 /// Inhalt der (bereits geprüften) Update-Datei lesen.
-pub fn parse_manifest(msg: &[u8]) -> Result<(String, u64, [u8; 32], String), &'static str> {
+fn parse_manifest(msg: &[u8]) -> Result<Katalog, &'static str> {
     let text = std::str::from_utf8(msg).map_err(|_| tr!("Update-Datei ist kein gültiger Text.", "Update file is not valid text."))?;
     let mut lines = text.split('\n');
     if lines.next() != Some("bitcubby-update 1") {
         return Err(tr!("Unbekanntes Format der Update-Datei.", "Unknown update file format."));
     }
     let (mut version, mut size, mut sha, mut notes) = (None, None, None, String::new());
+    let mut module: Vec<Eintrag> = Vec::new();
     for l in lines {
         let Some((k, v)) = l.split_once('=') else { continue };
         match k {
@@ -146,13 +209,31 @@ pub fn parse_manifest(msg: &[u8]) -> Result<(String, u64, [u8; 32], String), &'s
             "notes" => {
                 notes = v.replace("\\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control()).take(2000).collect();
             }
+            // Versionen vor den Modulen überlesen diese Zeilen
+            "modul" => {
+                if let Some(e) = parse_modul(v).filter(|e| !module.iter().any(|m| m.id == e.id)) {
+                    module.push(e);
+                }
+            }
             _ => {} // unbekannte Felder ignorieren
         }
     }
     match (version, size, sha) {
-        (Some(v), Some(s), Some(h)) => Ok((v, s, h, notes)),
+        (Some(version), Some(size), Some(sha256)) => Ok(Katalog { version, size, sha256, notes, module, roh: Vec::new() }),
         _ => Err(tr!("Update-Datei unvollständig.", "Update file incomplete.")),
     }
+}
+
+/// Update-Datei: erst die Signatur prüfen, dann lesen.
+pub fn lesen(raw: &[u8]) -> Result<Katalog, String> {
+    let key = pubkey().ok_or(tr!("Updates sind in dieser Version noch nicht eingerichtet.", "Updates are not set up in this version."))?;
+    let (msg, sig) = split_signed(raw).ok_or(tr!("Update-Datei ohne gültige Signatur – ignoriert.", "Update file without a valid signature – ignored."))?;
+    if !verify(msg, &sig, &key) && !auto_pubkey().is_some_and(|k| verify(msg, &sig, &k)) {
+        return Err(tr!("Signatur der Update-Datei stimmt NICHT – abgelehnt.", "Update file signature does NOT match – rejected.").into());
+    }
+    let mut k = parse_manifest(msg)?;
+    k.roh = raw.to_vec();
+    Ok(k)
 }
 
 /// „https://host/pfad“ → (host, pfad). Nur HTTPS, nur erlaubte Server, kein Port, keine Anmeldedaten.
@@ -247,7 +328,7 @@ fn verify(msg: &[u8], sig: &[u8; 64], key: &[u8; 64]) -> bool {
 // ---------------------------------------------------------------- HTTPS (winhttp.dll)
 
 /// Datei von GitHub laden. Weiterleitungen werden selbst verfolgt und jede geprüft.
-fn fetch(url: &str, limit: u64, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
+pub fn laden(url: &str, limit: u64, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     let lib = Lib::load("winhttp.dll").ok_or(tr!("Windows-Netzwerkdienst nicht verfügbar.", "Windows network service not available."))?;
     type H = *mut c_void;
     unsafe {
@@ -363,20 +444,30 @@ impl Drop for Guard {
 
 // ---------------------------------------------------------------- Prüfen
 
-fn check_now() -> Result<Option<Info>, String> {
-    let (Some(repo), Some(key)) = (REPO, pubkey()) else {
-        return Err(tr!("Updates sind in dieser Version noch nicht eingerichtet.", "Updates are not set up in this version.").into());
-    };
-    let raw = fetch(&format!("https://github.com/{repo}/releases/latest/download/update.txt"), MAX_MANIFEST, &|_, _| {})?;
-    let (msg, sig) = split_signed(&raw).ok_or(tr!("Update-Datei ohne gültige Signatur – ignoriert.", "Update file without a valid signature – ignored."))?;
-    if !verify(msg, &sig, &key) && !auto_pubkey().is_some_and(|k| verify(msg, &sig, &k)) {
-        return Err(tr!("Signatur der Update-Datei stimmt NICHT – Update abgelehnt.", "Update file signature does NOT match – update rejected.").into());
-    }
-    let (version, size, sha256, notes) = parse_manifest(msg)?;
-    let (Some(new), Some(cur)) = (parse_version(&version), parse_version(crate::VERSION)) else {
+fn katalog(release: &str) -> Result<Katalog, String> {
+    let repo = REPO.ok_or(tr!("Updates nicht eingerichtet.", "Updates not set up."))?;
+    lesen(&laden(&format!("https://github.com/{repo}/releases/{release}/update.txt"), MAX_MANIFEST, &|_, _| {})?)
+}
+
+/// Der Katalog, der zu genau dieser Version gehört. Er nennt die Module, die zu ihr passen.
+pub fn eigener_katalog() -> Result<Katalog, String> {
+    let k = katalog(&format!("download/v{}", crate::VERSION))?;
+    if k.version != crate::VERSION {
         return Err(tr!("Unbekannte Versionsnummer.", "Unknown version number.").into());
+    }
+    Ok(k)
+}
+
+/// `test`: auch Versionen, die noch erprobt werden
+fn check_now(test: bool) -> Result<Option<Katalog>, String> {
+    let fest = katalog("latest/download");
+    let probe = if test { katalog("download/test").ok() } else { None };
+    let k = match (fest, probe) {
+        (Ok(a), Some(b)) => if neuer(&b.version, &a.version) { b } else { a },
+        (Err(_), Some(b)) => b,
+        (r, None) => r?,
     };
-    Ok((new > cur).then_some(Info { version, notes, size, sha256 }))
+    Ok(neuer(&k.version, crate::VERSION).then_some(k))
 }
 
 /// Nach Updates suchen (im Hintergrund). `quiet`: nur melden, wenn es eins gibt.
@@ -387,12 +478,23 @@ pub fn check(quiet: bool) {
     BUSY.store(true, Ordering::Relaxed);
     with(|s| s.st = St::Checking);
     crate::settings::invalidate();
+    let test = with_app(|a| a.settings.behavior.update_test).unwrap_or(false);
     bg::run(move || {
-        let r = check_now();
+        // Erst die Zentrale. Ist sie aktuell, die Module.
+        let r = check_now(test).map(|k| match k {
+            Some(k) => (Some(k), None),
+            None => (None, eigener_katalog().ok()),
+        });
         Box::new(move || {
             BUSY.store(false, Ordering::Relaxed);
+            let r = r.map(|(z, kat)| match (z, kat.map(|k| crate::modul::veraltet(&k))) {
+                (Some(k), _) => Some(Neu::Zentrale(k)),
+                (None, Some(v)) if !v.is_empty() => Some(Neu::Module(v)),
+                _ => None,
+            });
             let new_version = match &r {
-                Ok(Some(i)) => Some(i.version.clone()),
+                Ok(Some(Neu::Zentrale(k))) => Some(trf!("BitCubby {} ist verfügbar – Einstellungen → Über", "BitCubby {} is available – Settings → About", k.version)),
+                Ok(Some(Neu::Module(v))) => Some(trf!("Update für {} – Einstellungen → Über", "Update for {} – Settings → About", namen(v))),
                 _ => None,
             };
             with(|s| {
@@ -404,10 +506,14 @@ pub fn check(quiet: bool) {
                 }
             });
             if let (true, Some(v)) = (quiet, new_version) {
-                crate::toast::show(&trf!("BitCubby {v} ist verfügbar – Einstellungen → Über", "BitCubby {v} is available – Settings → About"));
+                crate::toast::show(&v);
             }
         })
     });
+}
+
+fn namen(v: &[usize]) -> String {
+    v.iter().map(|&i| crate::modul::MODULE[i].name).collect::<Vec<_>>().join(", ")
 }
 
 /// Einmal beim Start, falls eingeschaltet – mit etwas Abstand, damit der Start schnell bleibt.
@@ -423,7 +529,7 @@ pub fn startup() {
 
 // ---------------------------------------------------------------- Installieren
 
-fn install(info: Info) {
+fn install(info: Katalog) {
     if busy() {
         return;
     }
@@ -446,7 +552,7 @@ fn install(info: Info) {
     });
 }
 
-fn download_and_replace(info: &Info) -> Result<PathBuf, String> {
+fn download_and_replace(info: &Katalog) -> Result<PathBuf, String> {
     let repo = REPO.ok_or(tr!("Updates nicht eingerichtet.", "Updates not set up."))?;
     let exe = std::env::current_exe().map_err(|_| tr!("Eigener Pfad unbekannt.", "Own path unknown."))?;
     let dir = exe.parent().ok_or(tr!("Eigener Ordner unbekannt.", "Own folder unknown."))?.to_path_buf();
@@ -454,7 +560,7 @@ fn download_and_replace(info: &Info) -> Result<PathBuf, String> {
         return Err(tr!("BitCubby liegt nicht auf einem lokalen Laufwerk – bitte von Hand aktualisieren.", "BitCubby is not on a local drive – please update manually.").into());
     }
     let url = format!("https://github.com/{repo}/releases/download/v{}/bitcubby.exe", info.version);
-    let data = fetch(&url, MAX_EXE, &|d, _| DL_DONE.store(d, Ordering::Relaxed))?;
+    let data = laden(&url, MAX_EXE, &|d, _| DL_DONE.store(d, Ordering::Relaxed))?;
     // Genau die Datei aus der signierten Beschreibung?
     if data.len() as u64 != info.size || sha256(&data) != Some(info.sha256) || !data.starts_with(b"MZ") {
         return Err(tr!("Die geladene Datei passt nicht zur signierten Beschreibung – NICHT installiert.", "The downloaded file doesn't match the signed description – NOT installed.").into());
@@ -537,13 +643,24 @@ pub fn act(_hwnd: HWND, t: T) {
             })
             .flatten()
             {
-                install(i);
+                match i {
+                    Neu::Zentrale(k) => install(k),
+                    Neu::Module(v) => {
+                        with(|s| s.st = St::Idle);
+                        v.into_iter().for_each(crate::modul::holen);
+                        crate::settings::open(crate::settings::Page::Module, None);
+                    }
+                }
             }
         }
-        T::UpdAuto => {
+        T::UpdAuto | T::UpdTest => {
             with_app(|a| {
                 let mut b = a.settings.behavior;
-                b.update_check = !b.update_check;
+                if t == T::UpdAuto {
+                    b.update_check = !b.update_check;
+                } else {
+                    b.update_test = !b.update_test;
+                }
                 a.set_behavior(b);
             });
         }
@@ -554,9 +671,9 @@ pub fn act(_hwnd: HWND, t: T) {
 
 /// Karte „Updates“. Liefert die Höhe.
 pub fn card(p: &mut P, x: f32, y: f32, w: f32) -> f32 {
-    let auto = with_app(|a| a.settings.behavior.update_check).unwrap_or(false);
+    let (auto, test) = with_app(|a| (a.settings.behavior.update_check, a.settings.behavior.update_test)).unwrap_or_default();
     let ok = configured();
-    let h = 124.0;
+    let h = 182.0;
     p.card(x, y, w, h);
     ST.with(|c| {
         let Ok(s) = c.try_borrow() else { return };
@@ -565,7 +682,8 @@ pub fn card(p: &mut P, x: f32, y: f32, w: f32) -> f32 {
             St::Idle => (tr!("Nur auf Klick – eine HTTPS-Anfrage an GitHub, nur signierte Updates.", "Only on click – one HTTPS request to GitHub, signed updates only.").into(), C_MUTED),
             St::Checking => (tr!("Suche …", "Checking …").into(), C_MUTED),
             St::Current => (trf!("BitCubby {} ist aktuell.", "BitCubby {} is up to date.", crate::VERSION), C_OK),
-            St::Available(i) => (trf!("Version {} ist verfügbar ({}).", "Version {} is available ({}).", i.version, fmt_size(i.size)), C_FG),
+            St::Available(Neu::Zentrale(i)) => (trf!("Version {} ist verfügbar ({}).", "Version {} is available ({}).", i.version, fmt_size(i.size)), C_FG),
+            St::Available(Neu::Module(v)) => (trf!("Neue Version von {}.", "New version of {}.", namen(v)), C_FG),
             St::Downloading(i) => {
                 let d = DL_DONE.load(Ordering::Relaxed);
                 (trf!("Lade Version {} … {} von {}", "Downloading version {} … {} of {}", i.version, fmt_size(d), fmt_size(i.size)), C_MUTED)
@@ -582,7 +700,7 @@ pub fn card(p: &mut P, x: f32, y: f32, w: f32) -> f32 {
             let bw = p.text_w(label, 12.5, Weight::Semi) + 28.0;
             p.button(x + w - 18.0 - bw, y + 15.0, label, kind, a);
         }
-        if let St::Available(i) = &s.st {
+        if let St::Available(Neu::Zentrale(i)) = &s.st {
             if !i.notes.is_empty() {
                 p.para(&i.notes, x + 18.0, y + 58.0, 11.5, C_MUTED, w - 36.0, 1);
             }
@@ -592,6 +710,10 @@ pub fn card(p: &mut P, x: f32, y: f32, w: f32) -> f32 {
     p.text_c(tr!("Beim Start automatisch nachsehen", "Check automatically at startup"), x + 18.0, y + 84.0, 13.0, Weight::Normal, if ok { C_FG } else { C_MUTED }, w - 100.0);
     p.text_c(tr!("Einmal pro Start, ohne etwas zu installieren", "Once per start, without installing anything"), x + 18.0, y + 102.0, 11.0, Weight::Normal, C_MUTED, w - 100.0);
     p.toggle(x + w - 56.0, y + 93.0, auto, ok, Act::Tool(T::UpdAuto));
+    p.line(x + 16.0, y + 120.0, w - 32.0);
+    p.text_c(tr!("Testversionen", "Test versions"), x + 18.0, y + 142.0, 13.0, Weight::Normal, if ok { C_FG } else { C_MUTED }, w - 100.0);
+    p.text_c(tr!("Neues früher bekommen – Fehler auch", "Get new things earlier – and mistakes too"), x + 18.0, y + 160.0, 11.0, Weight::Normal, C_MUTED, w - 100.0);
+    p.toggle(x + w - 56.0, y + 151.0, test, ok, Act::Tool(T::UpdTest));
     h
 }
 
@@ -640,8 +762,53 @@ mod tests {
         let (msg, sig) = split_signed(&t).unwrap();
         assert_eq!(sig, [0xaa; 64]);
         assert!(msg.ends_with(b"\\nTon\n"));
-        let (v, s, _, n) = parse_manifest(msg).unwrap();
-        assert_eq!((v.as_str(), s, n.as_str()), ("0.8.0", 900000, "Neu:\nTon"));
+        let k = parse_manifest(msg).unwrap();
+        assert_eq!((k.version.as_str(), k.size, k.notes.as_str()), ("0.8.0", 900000, "Neu:\nTon"));
+        assert!(k.module.is_empty(), "so sahen die Dateien vor den Modulen aus");
         assert!(parse_manifest(b"bitcubby-update 2\n").is_err());
+    }
+
+    #[test]
+    fn module_im_katalog() {
+        let sha = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let zeilen = [
+            format!("clips 0.19.0 2000000 {sha}"),
+            format!("smooth 0.6.0 3000000 {sha}"),
+            // Zweiter Eintrag, falsche Version, zu groß, zu klein, Pfad als Name, Anhang, kurze Summe
+            format!("clips 9.9.9 2000000 {sha}"),
+            format!("desk 1.2 2000000 {sha}"),
+            format!("tools 0.19.0 99999999999 {sha}"),
+            format!("tools 0.19.0 10 {sha}"),
+            format!("../x 0.19.0 2000000 {sha}"),
+            format!("tools 0.19.0 2000000 {sha} mehr"),
+            "tools 0.19.0 2000000 abcd".into(),
+        ];
+        let text = format!("bitcubby-update 1\nversion=0.19.0\nsize=900000\nsha256={sha}\nnotes=\n{}", zeilen.map(|z| format!("modul={z}\n")).concat());
+        let k = parse_manifest(text.as_bytes()).unwrap();
+        assert_eq!(k.module.iter().map(|e| (e.id.as_str(), e.version.as_str())).collect::<Vec<_>>(), [("clips", "0.19.0"), ("smooth", "0.6.0")]);
+        assert!(k.modul("desk").is_none());
+    }
+
+    #[test]
+    fn nur_die_beschriebene_datei_passt() {
+        let mut data = vec![0u8; 2000];
+        data[..2].copy_from_slice(b"MZ");
+        let e = Eintrag { id: "clips".into(), version: "1.0.0".into(), size: 2000, sha256: sha256(&data).unwrap() };
+        assert!(e.passt(&data));
+        data[1999] = 1;
+        assert!(!e.passt(&data));
+        assert!(!e.passt(&data[..1999]));
+    }
+
+    #[test]
+    fn hoeher() {
+        assert!(neuer("0.10.0", "0.9.9") && !neuer("0.9.9", "0.10.0") && !neuer("1.0.0", "1.0.0") && !neuer("x", "0.0.1"));
+    }
+
+    #[test]
+    fn unsigniertes_wird_abgelehnt() {
+        assert!(lesen(b"bitcubby-update 1\nversion=9.9.9\n").is_err());
+        let falsch = format!("bitcubby-update 1\nversion=9.9.9\nsize=900000\nsha256={}\nsig={}\n", "0".repeat(64), "a".repeat(128));
+        assert!(lesen(falsch.as_bytes()).is_err());
     }
 }

@@ -7,6 +7,10 @@ use crate::style::{Behavior, Style};
 #[cfg(windows)]
 use std::path::PathBuf;
 
+/// Alle Bit-Programme teilen sich `%APPDATA%\BitCubby`, jedes mit eigenen Dateien.
+#[cfg(windows)]
+const ORDNER: &str = "BitCubby";
+
 pub const MAX_FENCES: usize = 32;
 /// Höchstzahl Desktop-Symbole je Bereich.
 pub const MAX_DESKTOP_ITEMS: usize = 500;
@@ -50,7 +54,7 @@ pub struct Settings {
 pub fn migrate_from_deskbit() -> bool {
     let Some(appdata) = crate::shell::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData) else { return false };
     let old = PathBuf::from(&appdata).join("Deskbit");
-    let new = PathBuf::from(&appdata).join(crate::APP_NAME);
+    let new = PathBuf::from(&appdata).join(ORDNER);
     let (old_cfg, new_cfg) = (old.join("deskbit.cfg"), new.join("bitcubby.cfg"));
     let small = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
     if new_cfg.exists() || !small(&old_cfg) || std::fs::create_dir_all(&new).is_err() {
@@ -66,9 +70,21 @@ pub fn migrate_from_deskbit() -> bool {
 #[cfg(windows)]
 pub fn path() -> Option<PathBuf> {
     let dir = PathBuf::from(crate::shell::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)?)
-        .join(crate::APP_NAME);
+        .join(ORDNER);
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("bitcubby.cfg"))
+    Some(dir.join(crate::produkt::CFG))
+}
+
+/// Erster Start eines Moduls: die Einstellungen aus der Zeit übernehmen, als alles noch ein
+/// Programm war. Kopiert nur. Liefert `true`, wenn das Modul noch keine eigenen hatte.
+#[cfg(windows)]
+pub fn uebernehmen() -> bool {
+    let Some(p) = path().filter(|p| !p.exists()) else { return false };
+    let alt = p.with_file_name("bitcubby.cfg");
+    if alt != p && std::fs::symlink_metadata(&alt).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES) {
+        let _ = std::fs::copy(alt, p);
+    }
+    true
 }
 
 /// Erlaubt nur lokale Laufwerkspfade wie `C:\Ordner`.

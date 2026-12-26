@@ -21,7 +21,7 @@ pub struct Game {
 }
 
 /// Programme, die zwar Vollbild können, aber keine Spiele sind
-const NOT_GAMES: [&str; 32] = [
+const NOT_GAMES: [&str; 35] = [
     "explorer.exe",
     "chrome.exe",
     "msedge.exe",
@@ -50,6 +50,9 @@ const NOT_GAMES: [&str; 32] = [
     "obs64.exe",
     "bitclips.exe",
     "bitcubby.exe",
+    "bitdesk.exe",
+    "bittools.exe",
+    "bitsmooth.exe",
     "mstsc.exe",
     "msrdc.exe",
     "vmconnect.exe",

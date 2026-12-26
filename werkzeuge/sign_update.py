@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """update.txt für eine BitCubby-EXE erzeugen und signieren (für den GitHub-Ablauf).
 
-Aufruf: sign_update.py <bitcubby.exe> <version> <notes> <schlüssel.pem> <erwarteter-öffentlicher-schlüssel-hex> <ausgabe>
+Aufruf: sign_update.py <bitcubby.exe> <version> <notes> <schlüssel.pem> <erwarteter-öffentlicher-schlüssel-hex> <ausgabe> [<modul> …]
+
+<modul> ist entweder „id=pfad.exe“ (eigenes Modul, gleiche Version wie BitCubby) oder
+„id:version:größe:sha256“ (Modul aus einem anderen Repository, z. B. BitSmooth).
 
 Format genau wie release-signieren.ps1:
-  bitcubby-update 1\nversion=…\nsize=…\nsha256=…\nnotes=…\nsig=<r‖s hex>\n
+  bitcubby-update 1\nversion=…\nsize=…\nsha256=…\nnotes=…\nmodul=<id> <version> <größe> <sha256>\n…\nsig=<r‖s hex>\n
 Signatur: ECDSA P-256 über SHA-256 der Zeilen vor „sig=“, über OpenSSL.
 """
 import hashlib, os, re, subprocess, sys, tempfile
@@ -54,15 +57,30 @@ def load_key(keyfile: str, d: str) -> str:
         sys.exit(f'OpenSSL kann den Schlüssel nicht lesen (DER {len(der)} Byte): {err}')
     return k
 
+def exe_lesen(pfad: str, version: str) -> bytes:
+    data = open(pfad, 'rb').read()
+    if len(data) < 1024 or data[:2] != b'MZ': sys.exit(f'{pfad}: keine EXE')
+    if len(data) > 20 * 1024 * 1024: sys.exit(f'{pfad}: zu groß')
+    # Version muss in der EXE stehen (Versionsinfo, UTF-16)
+    if version.encode('utf-16-le') not in data: sys.exit(f'{pfad} trägt nicht die Version {version}')
+    return data
+
+def modul_zeile(m: str, version: str) -> str:
+    fremd = re.fullmatch(r'([a-z]{1,20}):(\d{1,4}\.\d{1,4}\.\d{1,4}):(\d{4,8}):([0-9a-f]{64})', m)
+    if fremd: return 'modul=' + ' '.join(fremd.groups()) + '\n'
+    eigen = re.fullmatch(r'([a-z]{1,20})=(.+)', m)
+    if not eigen: sys.exit(f'Modul-Angabe ungültig: {m}')
+    data = exe_lesen(eigen.group(2), version)
+    return f'modul={eigen.group(1)} {version} {len(data)} {hashlib.sha256(data).hexdigest()}\n'
+
 def main():
     exe, version, notes, keyfile, want_pub, out = sys.argv[1:7]
     if not re.fullmatch(r'\d{1,4}\.\d{1,4}\.\d{1,4}', version): sys.exit('Version ungültig')
-    data = open(exe, 'rb').read()
-    if len(data) < 1024 or data[:2] != b'MZ': sys.exit('keine EXE')
-    # Version muss in der EXE stehen (Versionsinfo, UTF-16)
-    if version.encode('utf-16-le') not in data: sys.exit(f'EXE trägt nicht die Version {version}')
+    data = exe_lesen(exe, version)
     notes = notes.replace('\r', '').replace('\n', '\\n')
     text = f'bitcubby-update 1\nversion={version}\nsize={len(data)}\nsha256={hashlib.sha256(data).hexdigest()}\nnotes={notes}\n'
+    text += ''.join(modul_zeile(m, version) for m in sys.argv[7:])
+    if len(text) > 15000: sys.exit('update.txt wird zu groß')
     with tempfile.TemporaryDirectory() as d:
         keyfile = load_key(keyfile, d)
         # Schlüssel muss zum eingebauten öffentlichen Schlüssel passen
@@ -76,7 +94,7 @@ def main():
         p = os.path.join(d, 'pub.der'); open(p, 'wb').write(pub)
         subprocess.run(['openssl', 'dgst', '-sha256', '-verify', p, '-keyform', 'DER', '-signature', s, m], check=True, capture_output=True)
     open(out, 'wb').write((text + f'sig={sig.hex()}\n').encode())
-    print(f'update.txt: Version {version}, {len(data)} Byte')
+    print(f'update.txt: Version {version}, {len(data)} Byte, {len(sys.argv) - 7} Module')
 
 if __name__ == '__main__':
     main()

@@ -1,5 +1,5 @@
 //! Einstellungsfenster: selbst gezeichnet, im Stil von BitCubby.
-//! Seiten: Aussehen, Verhalten, Bereiche, Gesperrte Dateien, Treiber, Sicherheit, Über.
+//! Jedes Programm zeigt nur seine eigenen Seiten (`gehoert_hierher`).
 
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::config::Kind;
 use crate::gfx::{Canvas, RectF, RectI, Rgba};
 use crate::look::{self, Frame, ItemVis};
+use crate::produkt::{CLIPS, DESK, TOOLS, ZENTRALE};
 use crate::style::*;
 use crate::text::{self, Spec, Weight};
 use crate::util::{lparam_xy, wide};
@@ -44,6 +45,7 @@ pub(crate) const C_WARN: Rgba = Rgba::hex(0xE0B36A, 255);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
+    Module,
     Look,
     Behavior,
     Areas,
@@ -58,28 +60,36 @@ pub enum Page {
     About,
 }
 
-/// Seitenleiste: `None` = Gruppenüberschrift; Texte (Deutsch, Englisch)
-const PAGES: [(Option<Page>, &str, &str); 16] = [
-    (None, "Spiel-Clips", "Game clips"),
-    (Some(Page::Library), "Meine Clips", "My clips"),
-    (Some(Page::Clips), "Clip-Einstellungen", "Clip settings"),
-    (None, "Desktop-Bereiche", "Desktop areas"),
-    (Some(Page::Areas), "Bereiche", "Areas"),
-    (Some(Page::Look), "Aussehen", "Appearance"),
-    (Some(Page::Behavior), "Verhalten", "Behavior"),
-    (None, "Extras", "Extras"),
-    (Some(Page::Display), "Monitor & Ton", "Display & sound"),
-    (Some(Page::Locks), "Gesperrte Dateien", "Locked files"),
-    (Some(Page::Disk), "Speicherplatz", "Disk usage"),
-    (Some(Page::Startup), "Autostart", "Startup apps"),
-    (Some(Page::Hardware), "Hardware", "Hardware"),
-    (None, "", ""),
-    (Some(Page::Security), "Sicherheit", "Security"),
-    (Some(Page::About), "Über", "About"),
+/// Seitenleiste: Texte (Deutsch, Englisch)
+const PAGES: [(Page, &str, &str); 13] = [
+    (Page::Module, "Module", "Modules"),
+    (Page::Library, "Meine Clips", "My clips"),
+    (Page::Clips, "Clip-Einstellungen", "Clip settings"),
+    (Page::Areas, "Bereiche", "Areas"),
+    (Page::Look, "Aussehen", "Appearance"),
+    (Page::Behavior, "Verhalten", "Behavior"),
+    (Page::Display, "Monitor & Ton", "Display & sound"),
+    (Page::Locks, "Gesperrte Dateien", "Locked files"),
+    (Page::Disk, "Speicherplatz", "Disk usage"),
+    (Page::Startup, "Autostart", "Startup apps"),
+    (Page::Hardware, "Hardware", "Hardware"),
+    (Page::Security, "Sicherheit", "Security"),
+    (Page::About, "Über", "About"),
 ];
 
+/// Gehört die Seite zu diesem Programm?
+fn gehoert_hierher(p: Page) -> bool {
+    match p {
+        Page::Module | Page::Security => ZENTRALE,
+        Page::Library | Page::Clips => CLIPS,
+        Page::Areas | Page::Look | Page::Behavior => DESK,
+        Page::Display | Page::Locks | Page::Disk | Page::Startup | Page::Hardware => TOOLS,
+        Page::About => true,
+    }
+}
+
 fn page_title(page: Page) -> &'static str {
-    PAGES.iter().find(|x| x.0 == Some(page)).map_or("", |x| tr!(x.1, x.2))
+    PAGES.iter().find(|x| x.0 == page).map_or("", |x| tr!(x.1, x.2))
 }
 
 
@@ -116,6 +126,7 @@ struct Tools {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Act {
     Tool(crate::tools::T),
+    Modul(usize, crate::modul::MAct),
     Nav(Page),
     Lang(u8),
     Close,
@@ -397,6 +408,10 @@ fn snapshot(target: Option<HWND>) -> Option<Model> {
     Some(m)
 }
 
+fn fenstertitel() -> String {
+    trf!("{} – Einstellungen", "{} – Settings", crate::APP_NAME)
+}
+
 fn create_window() -> HWND {
     unsafe {
         let hinst = GetModuleHandleW(null());
@@ -426,7 +441,7 @@ fn create_window() -> HWND {
         let wa = mi.rcWork;
         let x = wa.left + ((wa.right - wa.left) - w) / 2;
         let y = wa.top + ((wa.bottom - wa.top) - h) / 2;
-        let title = wide(tr!("BitCubby – Einstellungen", "BitCubby – Settings"));
+        let title = wide(&fenstertitel());
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             class.as_ptr(),
@@ -653,21 +668,14 @@ fn paint(hwnd: HWND) {
     let side = p.r(0.0, 0.0, SIDEBAR, p.h);
     p.c.fill_rect(RectI { h, ..side }, C_SIDE);
     draw_logo(&mut p.c, 22.0 * s, 24.0 * s, 28.0 * s);
-    p.text_c("BitCubby", 60.0, 38.0, 16.0, Weight::Semi, C_FG, 140.0);
+    p.text_c(crate::APP_NAME, 60.0, 38.0, 16.0, Weight::Semi, C_FG, 140.0);
     let mut y = 80.0;
     let rh = 31.0;
-    for (pg, de, en) in PAGES {
+    for (pg, de, en) in PAGES.into_iter().filter(|x| gehoert_hierher(x.0)) {
         let label = tr!(de, en);
-        let Some(pg) = pg else {
-            // Gruppenüberschrift
-            if !label.is_empty() {
-                p.text_c(&label.to_uppercase(), 24.0, y + 14.0, 10.5, Weight::Semi, C_FAINT, 150.0);
-                y += 26.0;
-            } else {
-                y += 12.0;
-            }
-            continue;
-        };
+        if pg == Page::About {
+            y += 12.0;
+        }
         let a = Act::Nav(pg);
         let r = p.rf(12.0, y, SIDEBAR - 24.0, rh - 2.0);
         if pg == page {
@@ -721,6 +729,11 @@ fn paint(hwnd: HWND) {
     p.text_c(title, CX, 40.0, 22.0, Weight::Semi, C_FG, 400.0);
 
     let scroll_max = match page {
+        Page::Module => {
+            let y = crate::modul::page(&mut p);
+            allgemein(&mut p, &model, y + 8.0);
+            0
+        }
         Page::Look => {
             page_look(&mut p, &model, scope_one, &shown);
             0
@@ -730,16 +743,16 @@ fn paint(hwnd: HWND) {
             0
         }
         Page::Areas => page_areas(&mut p, &model, scroll),
-        Page::Locks => page_locks(&mut p, &tools, scroll),
+        Page::Locks => page_locks(&mut p, &model, &tools, scroll),
         Page::Display | Page::Disk | Page::Startup | Page::Hardware | Page::Clips | Page::Library => {
             crate::tools::page(page, &mut p, scroll)
         }
         Page::Security => {
-            page_security(&mut p, &model);
+            page_security(&mut p);
             0
         }
         Page::About => {
-            page_about(&mut p);
+            page_about(&mut p, &model);
             0
         }
     };
@@ -1065,10 +1078,29 @@ fn page_behavior(p: &mut P, m: &Model) {
         p,
         y + 18.0,
         &[
-            (tr!("Mit Windows starten", "Start with Windows"), tr!("BitCubby startet bei der Anmeldung (nur für dein Benutzerkonto).", "BitCubby starts when you sign in (only for your user account)."), m.autostart, Act::Autostart),
             (tr!("Im Rechtsklickmenü des Desktops", "In the desktop right-click menu"), tr!("„Neuer BitCubby-Bereich“ im Kontextmenü (Windows 11: Shift + Rechtsklick).", "“New BitCubby area” in the context menu (Windows 11: Shift + right-click)."), m.ctxmenu, Act::CtxMenu),
-            (tr!("„Wer sperrt das?“ im Explorer", "“Who is locking this?” in Explorer"), tr!("Shift + Rechtsklick auf eine Datei oder einen Ordner zeigt, welches Programm sie blockiert.", "Shift + right-click a file or folder to see which program is blocking it."), m.locks_menu, Act::LocksMenu),
+            (tr!("Downloads markieren", "Mark downloads"), tr!("Oranger Punkt an Dateien, die aus dem Internet stammen (Windows-Markierung).", "Orange dot on files that came from the internet (Windows mark)."), b.mark_web, Act::MarkWeb),
+            (
+                tr!("Verdächtige Dateinamen markieren", "Mark suspicious file names"),
+                tr!("Roter Punkt bei versteckten Steuerzeichen, mit denen sich z. B. eine .exe als PDF tarnt.", "Red dot for hidden control characters, e.g. an .exe disguised as a PDF."),
+                b.mark_spoof,
+                Act::MarkSpoof,
+            ),
         ],
+    );
+}
+
+/// Unter den Modulen: was für BitCubby selbst gilt
+fn allgemein(p: &mut P, m: &Model, y: f32) {
+    toggle_rows(
+        p,
+        y,
+        &[(
+            tr!("Mit Windows starten", "Start with Windows"),
+            tr!("BitCubby startet bei der Anmeldung und mit ihm die eingeschalteten Module.", "BitCubby starts when you sign in, and with it the modules that are switched on."),
+            m.autostart,
+            Act::Autostart,
+        )],
     );
 }
 
@@ -1211,7 +1243,7 @@ fn end_locker(hwnd: HWND, pid: u32) {
     start_locks(None);
 }
 
-fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
+fn page_locks(p: &mut P, m: &Model, t: &Tools, scroll: i32) -> i32 {
     let x = CX;
     let w = p.w - 34.0 - x;
     let has_path = t.locks_path.is_some();
@@ -1225,9 +1257,9 @@ fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
         p.para(
             tr!(
                 "Lässt sich eine Datei oder ein Ordner nicht löschen, weil „ein Prozess“ ihn verwendet? \
-                 BitCubby zeigt, welches Programm ihn offen hält – und kann es nach Rückfrage beenden.",
+                 BitTools zeigt, welches Programm ihn offen hält – und kann es nach Rückfrage beenden.",
                 "Can't delete a file or folder because “another process” is using it? \
-                 BitCubby shows which program keeps it open – and can close it after asking you."
+                 BitTools shows which program keeps it open – and can close it after asking you."
             ),
             x + 20.0,
             142.0,
@@ -1237,6 +1269,16 @@ fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
             3,
         );
         p.text(tr!("Schneller: im Explorer Shift + Rechtsklick → „Wer sperrt das? (BitCubby)“", "Faster: in Explorer, Shift + right-click → “Who is locking this? (BitCubby)”"), x + 20.0, 212.0, 12.0, Weight::Normal, C_MUTED, w - 40.0);
+        toggle_rows(
+            p,
+            274.0,
+            &[(
+                tr!("„Wer sperrt das?“ im Explorer", "“Who is locking this?” in Explorer"),
+                tr!("Shift + Rechtsklick auf eine Datei oder einen Ordner zeigt, welches Programm sie blockiert.", "Shift + right-click a file or folder to see which program is blocking it."),
+                m.locks_menu,
+                Act::LocksMenu,
+            )],
+        );
         return 0;
     };
     p.card(x, 124.0, w, 50.0);
@@ -1302,7 +1344,7 @@ fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
         }
         let mut btns: Vec<(&str, u8, Act)> = Vec::new();
         if l.is_self {
-            btns.push((tr!(tr!("BitCubby beenden", "Quit BitCubby"), "Quit BitCubby"), 2, Act::LocksEnd(l.pid)));
+            btns.push((tr!("BitTools beenden", "Quit BitTools"), 2, Act::LocksEnd(l.pid)));
         } else if l.is_explorer && l.can_end {
             btns.push((tr!("Explorer neu starten", "Restart Explorer"), 2, Act::LocksEnd(l.pid)));
         } else if l.can_end {
@@ -1313,7 +1355,7 @@ fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
         }
         let left = buttons_right(p, x + w - 16.0, y + (rh - 32.0) / 2.0, &btns);
         let tw = left - x - 30.0;
-        let title = if l.is_self { trf!("{} – BitCubby selbst", "{} – BitCubby itself", l.name) } else { l.name.clone() };
+        let title = if l.is_self { trf!("{} – BitTools selbst", "{} – BitTools itself", l.name) } else { l.name.clone() };
         p.text_c(&title, x + 18.0, y + 23.0, 13.5, Weight::Semi, C_FG, tw);
         let mut sub = trf!("Prozess {} · {}", "Process {} · {}", l.pid, l.why.join(", "));
         if l.more > 0 {
@@ -1329,31 +1371,17 @@ fn page_locks(p: &mut P, t: &Tools, scroll: i32) -> i32 {
     max
 }
 
-fn page_security(p: &mut P, m: &Model) {
-    let b = &m.beh;
-    let y = toggle_rows(
-        p,
-        80.0,
-        &[
-            (tr!("Downloads markieren", "Mark downloads"), tr!("Oranger Punkt an Dateien, die aus dem Internet stammen (Windows-Markierung).", "Orange dot on files that came from the internet (Windows mark)."), b.mark_web, Act::MarkWeb),
-            (
-                tr!("Verdächtige Dateinamen markieren", "Mark suspicious file names"),
-                tr!("Roter Punkt bei versteckten Steuerzeichen, mit denen sich z. B. eine .exe als PDF tarnt.", "Red dot for hidden control characters, e.g. an .exe disguised as a PDF."),
-                b.mark_spoof,
-                Act::MarkSpoof,
-            ),
-        ],
-    );
+fn page_security(p: &mut P) {
     let x = CX;
     let w = p.w - 34.0 - x;
-    let y = y + 18.0;
+    let y = 80.0;
     let lines = [
-        tr!("Keine Internetverbindung – BitCubby sendet und empfängt nichts, keine Telemetrie.", "No internet connection – BitCubby sends and receives nothing, no telemetry (except when you check for updates)."),
+        tr!("Internet nur für Updates und Module, nur zu GitHub. Keine Telemetrie, kein Konto.", "Internet only for updates and modules, only to GitHub. No telemetry, no account."),
+        tr!("Jedes Update und jedes Modul muss zur signierten Beschreibung passen, sonst wird es abgelehnt.", "Every update and every module must match the signed description, otherwise it is rejected."),
+        tr!("Module werden vor jedem Start geprüft. Eine veränderte Datei startet nicht.", "Modules are checked before every start. A changed file does not start."),
+        tr!("Jedes Modul läuft für sich. Stürzt eines ab, laufen die anderen weiter.", "Every module runs on its own. If one crashes, the others keep running."),
         tr!("Keine Administratorrechte – mit Adminrechten gestartet, beendet sich BitCubby sofort.", "No administrator rights – if started as admin, BitCubby exits immediately."),
-        tr!("Dateien werden nie verschoben oder geändert. Einsortierte Desktop-Symbole erhalten nur das Attribut „versteckt“.", "Files are never moved or changed. Desktop icons placed in areas only get the “hidden” attribute."),
-        tr!("Nur lokale Laufwerke – Netzwerkpfade werden abgelehnt.", "Local drives only – network paths are rejected."),
         tr!("Keine Erweiterung im Explorer, keine Dienste, keine Treiber.", "No Explorer extension, no services, no drivers."),
-        tr!("Programme werden nur nach Rückfrage beendet.", "Programs are only closed after asking you."),
     ];
     let ch = 24.0 + lines.len() as f32 * 30.0 + 56.0;
     p.card(x, y, w, ch);
@@ -1369,50 +1397,33 @@ fn page_security(p: &mut P, m: &Model) {
     p.button(x + w - 20.0 - bw, ly + 6.0, tr!("Ordner öffnen", "Open folder"), 0, Act::OpenCfgDir);
 }
 
-fn page_about(p: &mut P) {
+fn page_about(p: &mut P, _m: &Model) {
     let x = CX;
     let s = p.s;
-    draw_logo(&mut p.c, x * s, 84.0 * s, 64.0 * s);
-    p.text_c("BitCubby", x + 84.0, 104.0, 26.0, Weight::Semi, C_FG, 300.0);
-    p.text_c(&trf!("Version {} · Spiel-Clips und Desktop-Bereiche für Windows", "Version {} · Game clips and desktop areas for Windows", crate::VERSION), x + 84.0, 132.0, 12.5, Weight::Normal, C_MUTED, 500.0);
     let w = p.w - 34.0 - x;
-    p.card(x, 176.0, w, 170.0);
-    p.para(
+    draw_logo(&mut p.c, x * s, 84.0 * s, 64.0 * s);
+    p.text_c(crate::APP_NAME, x + 84.0, 104.0, 26.0, Weight::Semi, C_FG, 300.0);
+    p.text_c(&trf!("Version {}", "Version {}", crate::VERSION), x + 84.0, 132.0, 12.5, Weight::Normal, C_MUTED, 500.0);
+    let text = if ZENTRALE {
         tr!(
-            "Im Spiel speichert ein Tastendruck die letzten Sekunden als Video – kein Konto, keine Cloud. \
-             Dazu Desktop-Bereiche zum Ordnen der Symbole und ein paar praktische Windows-Werkzeuge.",
-            "One key press in a game saves the last seconds as a video – no account, no cloud. \
-             Plus desktop areas to organize your icons and a few handy Windows tools."
-        ),
-        x + 20.0,
-        194.0,
-        12.5,
-        C_FG,
-        w - 40.0,
-        3,
-    );
-    let key = crate::keys::label(crate::clips::ui::key());
-    let t1 = trf!("{key} im Spiel: Clip speichern", "{key} in a game: save a clip");
-    let tips = [
-        t1.as_str(),
-        tr!("Spiel-Clips → Letzte Clips → „Schneiden“: Clips kürzen", "Game clips → Recent clips → “Trim”: shorten clips"),
-        tr!("Desktop-Symbole in einen Bereich ziehen, um sie zu ordnen", "Drag desktop icons into an area to organize them"),
-        tr!("Rechtsklick auf die Titelleiste eines Bereichs: Umbenennen, Darstellung, Entfernen", "Right-click an area's title bar: rename, appearance, remove"),
-    ];
-    let mut y = 250.0;
-    for t in tips {
-        let d = p.rf(x + 22.0, y + 6.0, 5.0, 5.0);
-        p.c.fill_rrect(d, 2.5 * s, p.accent);
-        p.text(t, x + 36.0, y, 12.0, Weight::Normal, C_MUTED, w - 60.0);
-        y += 22.0;
+            "BitCubby ist die Zentrale: Es lädt die Module, die du brauchst, startet sie mit Windows und hält sie aktuell. Kein Konto, keine Cloud, keine Werbung.",
+            "BitCubby is the hub: it downloads the modules you need, starts them with Windows and keeps them up to date. No account, no cloud, no ads."
+        )
+    } else {
+        tr!("Ein Modul von BitCubby. Updates und Sprache stellst du dort ein.", "A module of BitCubby. Updates and language are set there.")
+    };
+    p.card(x, 176.0, w, 72.0);
+    p.para(text, x + 20.0, 194.0, 12.5, C_FG, w - 40.0, 2);
+    let mut y = 266.0;
+    if ZENTRALE {
+        p.text_c(tr!("Sprache", "Language"), x + 2.0, y + 16.0, 14.0, Weight::Semi, C_FG, 200.0);
+        let langs = [(tr!("Automatisch", "Automatic"), Act::Lang(crate::i18n::AUTO)), ("Deutsch", Act::Lang(crate::i18n::DE)), ("English", Act::Lang(crate::i18n::EN))];
+        p.seg(x + w - 330.0, y, 330.0, 32.0, &langs, crate::i18n::pref() as usize);
+        y += 48.0;
+        y += crate::update::card(p, x, y, w) + 18.0;
     }
-    p.text_c(tr!("Sprache", "Language"), x + 2.0, 378.0, 14.0, Weight::Semi, C_FG, 200.0);
-    let langs = [(tr!("Automatisch", "Automatic"), Act::Lang(crate::i18n::AUTO)), ("Deutsch", Act::Lang(crate::i18n::DE)), ("English", Act::Lang(crate::i18n::EN))];
-    p.seg(x + w - 330.0, 362.0, 330.0, 32.0, &langs, crate::i18n::pref() as usize);
-    let uh = crate::update::card(p, x, 410.0, w);
-    let y = 410.0 + uh + 18.0;
     p.text("© Bitwedel", x, y, 12.0, Weight::Normal, C_FAINT, 200.0);
-    p.button(x, y + 30.0, tr!("BitCubby beenden", "Quit BitCubby"), 2, Act::Quit);
+    p.button(x, y + 30.0, &trf!("{} beenden", "Quit {}", crate::APP_NAME), 2, Act::Quit);
 }
 
 // ---------------------------------------------------------------- Aktionen
@@ -1551,16 +1562,10 @@ fn perform(hwnd: HWND, a: Act) {
         Act::Quit => crate::quit(),
         Act::Lang(l) => {
             crate::i18n::set(l);
-            crate::clips::ui::lang_changed();
-            // Texte der Explorer-Menüeinträge in der neuen Sprache
-            if autostart::menu_enabled() {
-                autostart::set_menu(true);
-            }
-            if autostart::locks_menu_enabled() {
-                autostart::set_locks_menu(true);
-            }
-            unsafe { SetWindowTextW(hwnd, wide(tr!("BitCubby – Einstellungen", "BitCubby – Settings")).as_ptr()) };
+            crate::modul::sprache_geaendert();
+            sprache(hwnd);
         }
+        Act::Modul(i, a) => crate::modul::act(hwnd, i, a),
         Act::LocksMenu => {
             let on = !autostart::locks_menu_enabled();
             if !autostart::set_locks_menu(on) {
@@ -1597,6 +1602,24 @@ fn perform(hwnd: HWND, a: Act) {
         Act::Opacity | Act::Radius => {}
     }
     refresh();
+}
+
+/// Die Sprache hat gewechselt: Fenstertitel, Explorer-Einträge und Aufnahme-Prozess nachziehen.
+pub fn sprache(hwnd: HWND) {
+    if CLIPS {
+        crate::clips::ui::lang_changed();
+    }
+    if DESK && autostart::menu_enabled() {
+        autostart::set_menu(true);
+    }
+    if TOOLS && autostart::locks_menu_enabled() {
+        autostart::set_locks_menu(true);
+    }
+    let h = if hwnd.is_null() { with_state(|s| s.hwnd).unwrap_or(null_mut()) } else { hwnd };
+    if !h.is_null() {
+        unsafe { SetWindowTextW(h, wide(&fenstertitel()).as_ptr()) };
+        refresh();
+    }
 }
 
 fn region_at(x: i32, y: i32) -> Option<Act> {

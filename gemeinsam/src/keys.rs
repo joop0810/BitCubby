@@ -175,9 +175,15 @@ fn set_hint(h: Option<(u8, String)>) {
     HINT.with(|x| *x.borrow_mut() = h);
 }
 
+/// Das Audio-Kürzel gehört BitTools, einem anderen Prozess: aus dessen Datei lesen
+fn audio_kuerzel() -> Option<u32> {
+    let p = crate::config::path()?.with_file_name("tools.cfg");
+    Some(crate::config::load(&p)?.0.behavior.key_audio)
+}
+
 /// Belegt das andere eigene Kürzel schon diese Kombination?
 fn clash(t: u8, k: u32) -> bool {
-    k != 0 && if t == CLIP { current().is_some_and(|c| c.1 == k) } else { crate::clips::ui::key() == k }
+    k != 0 && if t == CLIP { audio_kuerzel() == Some(k) } else { crate::clips::ui::key() == k }
 }
 
 /// Tastendruck im Einstellungsfenster während der Aufnahme. Liefert true = verarbeitet.
@@ -215,7 +221,7 @@ pub fn on_key(v: u32) -> bool {
         return true;
     }
     if clash(t, k) {
-        set_hint(Some((t, trf!("{} ist schon für das andere BitCubby-Kürzel vergeben.", "{} is already used by the other BitCubby hotkey.", label(k)))));
+        set_hint(Some((t, trf!("{} ist schon für das andere Kürzel vergeben.", "{} is already used by the other hotkey.", label(k)))));
         crate::settings::invalidate();
         return true;
     }
@@ -239,7 +245,7 @@ pub fn act(_hwnd: HWND, t: T) {
             set_capture(NONE);
             set_hint(None);
             if clash(which, def) {
-                set_hint(Some((which, trf!("{} ist schon für das andere BitCubby-Kürzel vergeben.", "{} is already used by the other BitCubby hotkey.", label(def)))));
+                set_hint(Some((which, trf!("{} ist schon für das andere Kürzel vergeben.", "{} is already used by the other hotkey.", label(def)))));
             } else {
                 store(which, def);
                 apply();
